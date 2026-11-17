@@ -10965,7 +10965,7 @@ MonoBehaviour:
     responseTimeSeconds: 0
     velocityResistance: 10000
     neutralHoldEnabled: 1
-    neutralHoldStiffness: 200000
+    neutralHoldStiffness: 1000000
   arm:
     topicName: /TB20e_0/manipulated_arm_lever
     targetArticulationBody: {fileID: 1994538416}
@@ -10977,7 +10977,7 @@ MonoBehaviour:
     responseTimeSeconds: 0
     velocityResistance: 10000
     neutralHoldEnabled: 1
-    neutralHoldStiffness: 200000
+    neutralHoldStiffness: 1000000
   bucket:
     topicName: /TB20e_0/manipulated_bucket_lever
     targetArticulationBody: {fileID: 1299540273}
@@ -10989,7 +10989,7 @@ MonoBehaviour:
     responseTimeSeconds: 0
     velocityResistance: 10000
     neutralHoldEnabled: 1
-    neutralHoldStiffness: 200000
+    neutralHoldStiffness: 1000000
   swing:
     topicName: /TB20e_0/manipulated_swing_lever
     targetArticulationBody: {fileID: 1801097604}
@@ -11001,7 +11001,7 @@ MonoBehaviour:
     responseTimeSeconds: 0
     velocityResistance: 10000
     neutralHoldEnabled: 1
-    neutralHoldStiffness: 200000
+    neutralHoldStiffness: 1000000
   commandTimeoutSeconds: 0.2
 --- !u!114 &2140536180
 MonoBehaviour:

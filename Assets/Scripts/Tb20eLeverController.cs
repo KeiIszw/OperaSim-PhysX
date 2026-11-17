@@ -6,6 +6,9 @@ using UnityEngine;
 /// <summary>
 /// TB20e のレバー操作量を受信し、レバー→速度のアクチュエータ近似で各作業機を動かす。
 /// 操作中は速度駆動、中立時は任意の位置保持で油圧ロックを近似する。
+/// 操作中も、指令と逆向きへ押し戻す外力には位置保持と同じばねで抵抗する（逆流防止）。
+/// これがないと、保持中の小さな補正レバー（数%）で中立保持が外れ、速度差×velocityResistance の
+/// 弱い力しか残らず、掘削の反力で関節が10°以上押し流される（2026-11-13の掘削試験）。
 /// </summary>
 public class Tb20eLeverController : MonoBehaviour
 {
@@ -51,8 +54,23 @@ public class Tb20eLeverController : MonoBehaviour
         [Tooltip("中立保持の位置ゲイン。保持力は既存 xDrive.forceLimit で制限される。未校正。")]
         public float neutralHoldStiffness = 200000.0f;
 
+        [Tooltip("操作中に、外力で指令と逆向きへ押し戻されるのを中立保持と同じ強さで止める（油圧の逆流防止の近似）。")]
+        public bool backflowBlockEnabled = true;
+
         [NonSerialized]
         internal bool isHolding;
+
+        // 逆流防止の状態。blockDirection は指令の向き（+1/-1、0=無効）、
+        // blockPositionDegrees はその向きに最も進んだ位置で、ここより後ろへは戻さない。
+        [NonSerialized]
+        internal int blockDirection;
+
+        [NonSerialized]
+        internal float blockPositionDegrees;
+
+        // 今、押し戻されていてばねを効かせているか。
+        [NonSerialized]
+        internal bool blockEngaged;
 
         [NonSerialized]
         internal float holdPositionDegrees;
@@ -97,6 +115,9 @@ public class Tb20eLeverController : MonoBehaviour
     [Min(0.0f)]
     [Tooltip("この秒数を超えて指令が届かなければ、その軸の速度指令と遅延履歴をゼロにする。")]
     public float commandTimeoutSeconds = 0.2f;
+
+    // 逆流防止のばねを効かせ始める押し戻し量 [deg]。角度の計算誤差で効いたり切れたりしない程度の小ささ。
+    private const float BackflowEngageDegrees = 0.02f;
 
     private ROSConnection ros;
     private EmergencyStop emergencyStop;
@@ -148,7 +169,12 @@ public class Tb20eLeverController : MonoBehaviour
         InvalidateAllCommands();
         // Recapture the actual pose on re-enable, even if moved while disabled.
         foreach (var axis in new[] { boom, arm, bucket, swing })
-            if (axis != null) axis.isHolding = false;
+            if (axis != null)
+            {
+                axis.isHolding = false;
+                axis.blockDirection = 0;
+                axis.blockEngaged = false;
+            }
     }
 
     private void SubscribeAxis(LeverAxis axis, string axisName)
@@ -266,6 +292,9 @@ public class Tb20eLeverController : MonoBehaviour
                 SetVelocity(axis, 0);
                 return;
             }
+            // 押し戻されている最中に弁を閉じた時は、押し戻される前の位置を保持目標にする。
+            if (axis.blockDirection != 0) position = axis.blockPositionDegrees;
+            axis.blockDirection = 0;
             axis.holdPositionDegrees = body.twistLock == ArticulationDofLock.LimitedMotion
                 ? Mathf.Clamp(position, drive.lowerLimit, drive.upperLimit) : position;
             axis.isHolding = true;
@@ -284,6 +313,7 @@ public class Tb20eLeverController : MonoBehaviour
 
     private static void SetVelocity(LeverAxis axis, float velocity)
     {
+        bool wasHolding = axis.isHolding;
         axis.isHolding = false;
         if (axis.targetArticulationBody == null) return;
         var body = axis.targetArticulationBody;
@@ -292,11 +322,52 @@ public class Tb20eLeverController : MonoBehaviour
         drive.stiffness = 0;
         drive.damping = FiniteNonnegative(axis.velocityResistance) ? axis.velocityResistance : 0;
         drive.targetVelocity = float.IsNaN(velocity) || float.IsInfinity(velocity) ? 0 : velocity;
-        // Keep the scene's finite force limit and joint limits. target is unused.
+        UpdateBackflowBlock(axis, body, drive.targetVelocity, wasHolding);
+        if (axis.blockEngaged)
+        {
+            // 押し戻されている間だけ、最も進んだ位置へ戻すばねを効かせる。
+            drive.stiffness = axis.neutralHoldStiffness;
+            drive.target = axis.blockPositionDegrees;
+        }
+        // Keep the scene's finite force limit and joint limits.
         body.xDrive = drive;
         body.linearDamping = 0;
         body.angularDamping = 0;
         body.jointFriction = 0;
+    }
+
+    /// <summary>
+    /// 逆流防止の基準位置を更新する。指令の向きが変わった時だけ基準を取り直し、
+    /// 同じ向きの間は進んだ分だけ基準を進める（戻った分は基準に入れない）。
+    /// </summary>
+    private static void UpdateBackflowBlock(LeverAxis axis, ArticulationBody body, float velocity, bool wasHolding)
+    {
+        axis.blockEngaged = false;
+        if (velocity == 0 || !axis.backflowBlockEnabled || body.dofCount != 1
+            || !FiniteNonnegative(axis.neutralHoldStiffness) || axis.neutralHoldStiffness <= 0)
+        {
+            axis.blockDirection = 0;
+            return;
+        }
+        float position = body.jointPosition[0] * Mathf.Rad2Deg;
+        if (float.IsNaN(position) || float.IsInfinity(position))
+        {
+            axis.blockDirection = 0;
+            return;
+        }
+        int direction = velocity > 0 ? 1 : -1;
+        if (axis.blockDirection != direction)
+        {
+            // 中立保持から動き出す時は保持位置を引き継ぎ、保持中に押されていた分を手放さない。
+            axis.blockPositionDegrees = wasHolding ? axis.holdPositionDegrees : position;
+            axis.blockDirection = direction;
+        }
+        axis.blockPositionDegrees = direction > 0
+            ? Mathf.Max(axis.blockPositionDegrees, position)
+            : Mathf.Min(axis.blockPositionDegrees, position);
+        // ばねは両向きに働くので、普通に進んでいる時まで効かせると、1ステップの間に進んだ分を
+        // 引き戻して速度が指令より大きく落ちる（15°の指令が11.5°で止まった）。押し戻された時だけ効かせる。
+        axis.blockEngaged = direction * (position - axis.blockPositionDegrees) < -BackflowEngageDegrees;
     }
 
     private void InvalidateAllCommands()
