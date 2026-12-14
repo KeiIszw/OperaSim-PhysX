@@ -244,6 +244,12 @@ PrefabInstance:
     - targetCorrespondingSourceObject: {fileID: 5160823431791055626, guid: 83d460bb728bf544ebb0e05f65a2e752, type: 3}
       insertIndex: -1
       addedObject: {fileID: 119443543}
+    - targetCorrespondingSourceObject: {fileID: 5160823431791055626, guid: 83d460bb728bf544ebb0e05f65a2e752, type: 3}
+      insertIndex: -1
+      addedObject: {fileID: 119443545}
+    - targetCorrespondingSourceObject: {fileID: 5160823431791055626, guid: 83d460bb728bf544ebb0e05f65a2e752, type: 3}
+      insertIndex: -1
+      addedObject: {fileID: 119443544}
   m_SourcePrefab: {fileID: 100100000, guid: 83d460bb728bf544ebb0e05f65a2e752, type: 3}
 --- !u!1 &27743844 stripped
 GameObject:
@@ -604,6 +610,92 @@ MonoBehaviour:
   mountRotationOffsetEuler: {x: 0, y: 0, z: 0}
   vectorOutputFrame: 0
   orientationOutputFrame: 1
+  removeGravityFromAcceleration: 0
+  invertPublishedLinearAccelerationX: 0
+  invertPublishedLinearAccelerationY: 0
+  invertPublishedLinearAccelerationZ: 0
+  invertPublishedAngularVelocityX: 0
+  invertPublishedAngularVelocityY: 0
+  invertPublishedAngularVelocityZ: 0
+  orientationCovariance: 0
+  angularVelocityCovariance: 0
+  linearAccelerationCovariance: 0
+  latestAcceleration: {x: 0, y: 0, z: 0}
+  latestRotation: {x: 0, y: 0, z: 0, w: 1}
+  latestAngularVelocity: {x: 0, y: 0, z: 0}
+--- !u!114 &119443544
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 119443541}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 2f9225215b82caa9b345fbf6049c40ef, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  topicName: /TB20e/body/imu
+  frameID: 
+  sensorFrequency: 200
+  publishImuMessage: 0
+  publishSelectedEulerAngle: 1
+  selectedEulerAngleTopicName: /TB20e_0/current_body_pitch_angle
+  selectedEulerAngleAxis: 1
+  publishSelectedEulerAngleInDegrees: 1
+  wrapSelectedEulerAngleToSignedRange: 1
+  invertEulerRollSign: 0
+  invertEulerPitchSign: 0
+  invertEulerYawSign: 0
+  mountedObject: {fileID: 119443542}
+  referenceParent: {fileID: 0}
+  mountPositionOffset: {x: 0, y: 0, z: 0}
+  mountRotationOffsetEuler: {x: 0, y: -90, z: 0}
+  vectorOutputFrame: 0
+  orientationOutputFrame: 0
+  removeGravityFromAcceleration: 0
+  invertPublishedLinearAccelerationX: 0
+  invertPublishedLinearAccelerationY: 0
+  invertPublishedLinearAccelerationZ: 0
+  invertPublishedAngularVelocityX: 0
+  invertPublishedAngularVelocityY: 0
+  invertPublishedAngularVelocityZ: 0
+  orientationCovariance: 0
+  angularVelocityCovariance: 0
+  linearAccelerationCovariance: 0
+  latestAcceleration: {x: 0, y: 0, z: 0}
+  latestRotation: {x: 0, y: 0, z: 0, w: 1}
+  latestAngularVelocity: {x: 0, y: 0, z: 0}
+--- !u!114 &119443545
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 119443541}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 2f9225215b82caa9b345fbf6049c40ef, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  topicName: /TB20e/body/imu
+  frameID: 
+  sensorFrequency: 200
+  publishImuMessage: 0
+  publishSelectedEulerAngle: 1
+  selectedEulerAngleTopicName: /TB20e_0/current_body_roll_angle
+  selectedEulerAngleAxis: 0
+  publishSelectedEulerAngleInDegrees: 1
+  wrapSelectedEulerAngleToSignedRange: 1
+  invertEulerRollSign: 0
+  invertEulerPitchSign: 0
+  invertEulerYawSign: 0
+  mountedObject: {fileID: 119443542}
+  referenceParent: {fileID: 0}
+  mountPositionOffset: {x: 0, y: 0, z: 0}
+  mountRotationOffsetEuler: {x: 0, y: -90, z: 0}
+  vectorOutputFrame: 0
+  orientationOutputFrame: 0
   removeGravityFromAcceleration: 0
   invertPublishedLinearAccelerationX: 0
   invertPublishedLinearAccelerationY: 0
@@ -3473,7 +3565,7 @@ ArticulationBody:
   m_GameObject: {fileID: 667676198}
   m_Enabled: 1
   serializedVersion: 5
-  m_Mass: 1
+  m_Mass: 5
   m_ParentAnchorPosition: {x: -0.24520053, y: -0.8249, z: 0.0011690045}
   m_ParentAnchorRotation: {x: 0.6993399, y: -0.10451709, z: -0.10451709, w: 0.6993399}
   m_AnchorPosition: {x: -0.0000002190533, y: -0.00000002681813, z: -0.019830838}
@@ -3637,7 +3729,7 @@ ArticulationBody:
   m_GameObject: {fileID: 679505676}
   m_Enabled: 0
   serializedVersion: 5
-  m_Mass: 1
+  m_Mass: 10
   m_ParentAnchorPosition: {x: -0.28942317, y: -1.1694351, z: 0.016051799}
   m_ParentAnchorRotation: {x: 0, y: 0.7071068, z: 0, w: 0.7071068}
   m_AnchorPosition: {x: -0.28942293, y: -1.1694351, z: 0.01605166}
@@ -3895,155 +3987,6 @@ Transform:
   m_Children: []
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 50, y: -30, z: 0}
---- !u!1 &716582553
-GameObject:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  serializedVersion: 6
-  m_Component:
-  - component: {fileID: 716582554}
-  - component: {fileID: 716582557}
-  - component: {fileID: 716582556}
-  - component: {fileID: 716582555}
-  - component: {fileID: 716582558}
-  - component: {fileID: 716582559}
-  m_Layer: 0
-  m_Name: weihgt
-  m_TagString: Untagged
-  m_Icon: {fileID: 0}
-  m_NavMeshLayer: 0
-  m_StaticEditorFlags: 0
-  m_IsActive: 1
---- !u!4 &716582554
-Transform:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 716582553}
-  serializedVersion: 2
-  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
-  m_LocalPosition: {x: 0, y: 0, z: -0.244}
-  m_LocalScale: {x: 1, y: 1, z: 1}
-  m_ConstrainProportionsScale: 0
-  m_Children: []
-  m_Father: {fileID: 921942523}
-  m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
---- !u!65 &716582555
-BoxCollider:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 716582553}
-  m_Material: {fileID: 0}
-  m_IncludeLayers:
-    serializedVersion: 2
-    m_Bits: 0
-  m_ExcludeLayers:
-    serializedVersion: 2
-    m_Bits: 0
-  m_LayerOverridePriority: 0
-  m_IsTrigger: 0
-  m_ProvidesContacts: 0
-  m_Enabled: 0
-  serializedVersion: 3
-  m_Size: {x: 1, y: 1, z: 1}
-  m_Center: {x: 0, y: 0, z: 0}
---- !u!23 &716582556
-MeshRenderer:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 716582553}
-  m_Enabled: 0
-  m_CastShadows: 1
-  m_ReceiveShadows: 1
-  m_DynamicOccludee: 1
-  m_StaticShadowCaster: 0
-  m_MotionVectors: 1
-  m_LightProbeUsage: 1
-  m_ReflectionProbeUsage: 1
-  m_RayTracingMode: 2
-  m_RayTraceProcedural: 0
-  m_RenderingLayerMask: 1
-  m_RendererPriority: 0
-  m_Materials:
-  - {fileID: 10303, guid: 0000000000000000f000000000000000, type: 0}
-  m_StaticBatchInfo:
-    firstSubMesh: 0
-    subMeshCount: 0
-  m_StaticBatchRoot: {fileID: 0}
-  m_ProbeAnchor: {fileID: 0}
-  m_LightProbeVolumeOverride: {fileID: 0}
-  m_ScaleInLightmap: 1
-  m_ReceiveGI: 1
-  m_PreserveUVs: 0
-  m_IgnoreNormalsForChartDetection: 0
-  m_ImportantGI: 0
-  m_StitchLightmapSeams: 1
-  m_SelectedEditorRenderState: 3
-  m_MinimumChartSize: 4
-  m_AutoUVMaxDistance: 0.5
-  m_AutoUVMaxAngle: 89
-  m_LightmapParameters: {fileID: 0}
-  m_SortingLayerID: 0
-  m_SortingLayer: 0
-  m_SortingOrder: 0
-  m_AdditionalVertexStreams: {fileID: 0}
---- !u!33 &716582557
-MeshFilter:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 716582553}
-  m_Mesh: {fileID: 10202, guid: 0000000000000000e000000000000000, type: 0}
---- !u!54 &716582558
-Rigidbody:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 716582553}
-  serializedVersion: 4
-  m_Mass: 1000
-  m_Drag: 0
-  m_AngularDrag: 0.05
-  m_CenterOfMass: {x: 0, y: 0, z: 0}
-  m_InertiaTensor: {x: 1, y: 1, z: 1}
-  m_InertiaRotation: {x: 0, y: 0, z: 0, w: 1}
-  m_IncludeLayers:
-    serializedVersion: 2
-    m_Bits: 0
-  m_ExcludeLayers:
-    serializedVersion: 2
-    m_Bits: 0
-  m_ImplicitCom: 1
-  m_ImplicitTensor: 1
-  m_UseGravity: 1
-  m_IsKinematic: 0
-  m_Interpolate: 0
-  m_Constraints: 0
-  m_CollisionDetection: 0
---- !u!138 &716582559
-FixedJoint:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 716582553}
-  m_ConnectedBody: {fileID: 1694330607}
-  m_ConnectedArticulationBody: {fileID: 0}
-  m_BreakForce: Infinity
-  m_BreakTorque: Infinity
-  m_EnableCollision: 0
-  m_EnablePreprocessing: 1
-  m_MassScale: 1
-  m_ConnectedMassScale: 1
 --- !u!1 &785556047
 GameObject:
   m_ObjectHideFlags: 0
@@ -4184,7 +4127,7 @@ ArticulationBody:
   m_GameObject: {fileID: 807845406}
   m_Enabled: 1
   serializedVersion: 5
-  m_Mass: 1
+  m_Mass: 10
   m_ParentAnchorPosition: {x: -0.24431199, y: -0.43130958, z: -0.0052431077}
   m_ParentAnchorRotation: {x: 0.104335606, y: 0.699483, z: -0.699367, w: -0.103554845}
   m_AnchorPosition: {x: 0.0017882679, y: -0.000609402, z: -0.019843116}
@@ -6296,7 +6239,7 @@ ArticulationBody:
   m_GameObject: {fileID: 1267797250}
   m_Enabled: 1
   serializedVersion: 5
-  m_Mass: 1
+  m_Mass: 70
   m_ParentAnchorPosition: {x: -0.32805324, y: -0.22290155, z: -0.16521934}
   m_ParentAnchorRotation: {x: -0.000000074195576, y: 0.7071068, z: -0.00000007419556, w: 0.7071068}
   m_AnchorPosition: {x: 0, y: 0, z: 0}
@@ -6497,7 +6440,7 @@ ArticulationBody:
   m_GameObject: {fileID: 1994538409}
   m_Enabled: 1
   serializedVersion: 5
-  m_Mass: 1
+  m_Mass: 40
   m_ParentAnchorPosition: {x: -0.32024187, y: -1.2941165, z: -0.083432645}
   m_ParentAnchorRotation: {x: 0, y: 0.7071068, z: 0, w: -0.7071068}
   m_AnchorPosition: {x: 0, y: 0, z: 0}
@@ -6514,8 +6457,8 @@ ArticulationBody:
     lowerLimit: -120
     upperLimit: 70
     stiffness: 0
-    damping: 10000
-    forceLimit: 210925
+    damping: 77867.25
+    forceLimit: 6795.1997
     target: 0
     targetVelocity: 0
     driveType: 0
@@ -7622,7 +7565,7 @@ ArticulationBody:
   m_GameObject: {fileID: 1994538411}
   m_Enabled: 1
   serializedVersion: 5
-  m_Mass: 1
+  m_Mass: 95
   m_ParentAnchorPosition: {x: -0.7616149, y: 0.1354502, z: 0.18299377}
   m_ParentAnchorRotation: {x: 0, y: 0.7071068, z: 0, w: -0.7071068}
   m_AnchorPosition: {x: 0, y: 0, z: 0}
@@ -7639,8 +7582,8 @@ ArticulationBody:
     lowerLimit: 0
     upperLimit: 131
     stiffness: 0
-    damping: 10000
-    forceLimit: 445505
+    damping: 196600.28
+    forceLimit: 17156.611
     target: 0
     targetVelocity: 0
     driveType: 0
@@ -7908,7 +7851,7 @@ Rigidbody:
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 1994538407}
   serializedVersion: 4
-  m_Mass: 1000
+  m_Mass: 560
   m_Drag: 0
   m_AngularDrag: 0.05
   m_CenterOfMass: {x: 0, y: 0, z: 0}
@@ -8436,7 +8379,7 @@ ArticulationBody:
   m_GameObject: {fileID: 1994538413}
   m_Enabled: 1
   serializedVersion: 5
-  m_Mass: 1
+  m_Mass: 1010
   m_ParentAnchorPosition: {x: 0, y: 0, z: 0}
   m_ParentAnchorRotation: {x: -0.00000007419557, y: 0.00000007419557, z: 0.7071068, w: 0.7071068}
   m_AnchorPosition: {x: 0, y: 0, z: 0}
@@ -8479,7 +8422,7 @@ ArticulationBody:
   m_LinearDamping: 0
   m_AngularDamping: 0
   m_JointFriction: 0
-  m_CenterOfMass: {x: 0, y: 0, z: 0}
+  m_CenterOfMass: {x: 0.19446565, y: 0.2639999, z: -0.046724226}
   m_InertiaTensor: {x: 1, y: 1, z: 1}
   m_InertiaRotation: {x: 0, y: 0, z: 0, w: 1}
   m_IncludeLayers:
@@ -8488,7 +8431,7 @@ ArticulationBody:
   m_ExcludeLayers:
     serializedVersion: 2
     m_Bits: 0
-  m_ImplicitCom: 1
+  m_ImplicitCom: 0
   m_ImplicitTensor: 1
   m_Immovable: 0
   m_UseGravity: 1
@@ -8796,6 +8739,7 @@ MonoBehaviour:
   topicName: /tb20e/bucket/imu
   frameID: 
   sensorFrequency: 50
+  publishImuMessage: 1
   publishSelectedEulerAngle: 0
   selectedEulerAngleTopicName: '[robot_name]/imu/angle'
   selectedEulerAngleAxis: 1
@@ -9578,9 +9522,6 @@ PrefabInstance:
     - targetCorrespondingSourceObject: {fileID: -8679921383154817045, guid: 72b41df8511ff4f55ac6fed2ab8179fb, type: 3}
       insertIndex: -1
       addedObject: {fileID: 584550943}
-    - targetCorrespondingSourceObject: {fileID: -8679921383154817045, guid: 72b41df8511ff4f55ac6fed2ab8179fb, type: 3}
-      insertIndex: -1
-      addedObject: {fileID: 716582554}
     - targetCorrespondingSourceObject: {fileID: -2345578220987136123, guid: 72b41df8511ff4f55ac6fed2ab8179fb, type: 3}
       insertIndex: -1
       addedObject: {fileID: 1137036503}
@@ -9630,6 +9571,9 @@ PrefabInstance:
     - targetCorrespondingSourceObject: {fileID: 919132149155446097, guid: 72b41df8511ff4f55ac6fed2ab8179fb, type: 3}
       insertIndex: -1
       addedObject: {fileID: 411966532}
+    - targetCorrespondingSourceObject: {fileID: 919132149155446097, guid: 72b41df8511ff4f55ac6fed2ab8179fb, type: 3}
+      insertIndex: -1
+      addedObject: {fileID: 2140536179}
     - targetCorrespondingSourceObject: {fileID: -5636556580329058868, guid: 72b41df8511ff4f55ac6fed2ab8179fb, type: 3}
       insertIndex: -1
       addedObject: {fileID: 1994538419}
@@ -9717,71 +9661,7 @@ PrefabInstance:
     - targetCorrespondingSourceObject: {fileID: -6475330663044986230, guid: 72b41df8511ff4f55ac6fed2ab8179fb, type: 3}
       insertIndex: -1
       addedObject: {fileID: 1193411939}
-    - targetCorrespondingSourceObject: {fileID: 919132149155446097, guid: 72b41df8511ff4f55ac6fed2ab8179fb, type: 3}
-      insertIndex: -1
-      addedObject: {fileID: 2140536179}
   m_SourcePrefab: {fileID: 100100000, guid: 72b41df8511ff4f55ac6fed2ab8179fb, type: 3}
---- !u!114 &2140536179
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 1994538407}
-  m_Enabled: 0
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: f547ad62a2a8414e932d792b19b3051f, type: 3}
-  m_Name:
-  m_EditorClassIdentifier:
-  boom:
-    topicName: /manipulated_boom_lever
-    targetArticulationBody: {fileID: 1669873162}
-    positiveDirectionSign: -1
-    fullLeverTargetSpeedDegPerSecond: 50
-    negativeSpeedRatio: 1
-    deadbandPercent: 0
-    deadTimeSeconds: 0
-    responseTimeSeconds: 0
-    velocityResistance: 10000
-    neutralHoldEnabled: 1
-    neutralHoldStiffness: 200000
-  arm:
-    topicName: /manipulated_arm_lever
-    targetArticulationBody: {fileID: 1994538416}
-    positiveDirectionSign: 1
-    fullLeverTargetSpeedDegPerSecond: 50
-    negativeSpeedRatio: 1
-    deadbandPercent: 0
-    deadTimeSeconds: 0
-    responseTimeSeconds: 0
-    velocityResistance: 10000
-    neutralHoldEnabled: 1
-    neutralHoldStiffness: 200000
-  bucket:
-    topicName: /manipulated_bucket_lever
-    targetArticulationBody: {fileID: 1299540273}
-    positiveDirectionSign: 1
-    fullLeverTargetSpeedDegPerSecond: 50
-    negativeSpeedRatio: 1
-    deadbandPercent: 0
-    deadTimeSeconds: 0
-    responseTimeSeconds: 0
-    velocityResistance: 10000
-    neutralHoldEnabled: 1
-    neutralHoldStiffness: 200000
-  swing:
-    topicName: /manipulated_swing_lever
-    targetArticulationBody: {fileID: 1801097604}
-    positiveDirectionSign: -1
-    fullLeverTargetSpeedDegPerSecond: 50
-    negativeSpeedRatio: 1
-    deadbandPercent: 0
-    deadTimeSeconds: 0
-    responseTimeSeconds: 0
-    velocityResistance: 10000
-    neutralHoldEnabled: 1
-    neutralHoldStiffness: 200000
-  commandTimeoutSeconds: 0.2
 --- !u!1 &1994538407 stripped
 GameObject:
   m_CorrespondingSourceObject: {fileID: 919132149155446097, guid: 72b41df8511ff4f55ac6fed2ab8179fb, type: 3}
@@ -9846,7 +9726,7 @@ ArticulationBody:
   m_GameObject: {fileID: 1994538410}
   m_Enabled: 1
   serializedVersion: 5
-  m_Mass: 1
+  m_Mass: 55
   m_ParentAnchorPosition: {x: -0.21767825, y: 1.7710496, z: -0.14800557}
   m_ParentAnchorRotation: {x: 0, y: 0.7071068, z: 0, w: -0.7071068}
   m_AnchorPosition: {x: 0.0253, y: -0.218, z: 0}
@@ -9863,8 +9743,8 @@ ArticulationBody:
     lowerLimit: -123
     upperLimit: 0
     stiffness: 0
-    damping: 10000
-    forceLimit: 451655
+    damping: 151231
+    forceLimit: 13197.395
     target: 0
     targetVelocity: 0
     driveType: 0
@@ -9927,7 +9807,7 @@ ArticulationBody:
   m_GameObject: {fileID: 1994538412}
   m_Enabled: 0
   serializedVersion: 5
-  m_Mass: 1
+  m_Mass: 35
   m_ParentAnchorPosition: {x: -0.5669244, y: 0.27400213, z: 0.051429253}
   m_ParentAnchorRotation: {x: 0, y: 0, z: 0.7071069, w: 0.7071069}
   m_AnchorPosition: {x: 0, y: 0, z: 0}
@@ -9993,7 +9873,7 @@ ArticulationBody:
   m_GameObject: {fileID: 1994538414}
   m_Enabled: 1
   serializedVersion: 5
-  m_Mass: 1000
+  m_Mass: 40
   m_ParentAnchorPosition: {x: 0, y: 0, z: 0}
   m_ParentAnchorRotation: {x: -0.00000007419557, y: 0.00000007419557, z: 0.7071068, w: 0.7071068}
   m_AnchorPosition: {x: 0, y: 0, z: 0}
@@ -10154,6 +10034,71 @@ Transform:
   m_CorrespondingSourceObject: {fileID: 7007735092582743287, guid: c12a7b61b5050d61bbdc6698f0017fae, type: 3}
   m_PrefabInstance: {fileID: 1594949786}
   m_PrefabAsset: {fileID: 0}
+--- !u!114 &2140536179
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1994538407}
+  m_Enabled: 0
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: f547ad62a2a8414e932d792b19b3051f, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  boom:
+    topicName: /manipulated_boom_lever
+    targetArticulationBody: {fileID: 1669873162}
+    positiveDirectionSign: -1
+    fullLeverTargetSpeedDegPerSecond: 50
+    negativeSpeedRatio: 1
+    deadbandPercent: 0
+    deadTimeSeconds: 0
+    responseTimeSeconds: 0
+    velocityResistance: 196600.28
+    neutralHoldEnabled: 1
+    neutralHoldStiffness: 200000
+    backflowBlockEnabled: 1
+  arm:
+    topicName: /manipulated_arm_lever
+    targetArticulationBody: {fileID: 1994538416}
+    positiveDirectionSign: 1
+    fullLeverTargetSpeedDegPerSecond: 50
+    negativeSpeedRatio: 1
+    deadbandPercent: 0
+    deadTimeSeconds: 0
+    responseTimeSeconds: 0
+    velocityResistance: 151231
+    neutralHoldEnabled: 1
+    neutralHoldStiffness: 200000
+    backflowBlockEnabled: 1
+  bucket:
+    topicName: /manipulated_bucket_lever
+    targetArticulationBody: {fileID: 1299540273}
+    positiveDirectionSign: 1
+    fullLeverTargetSpeedDegPerSecond: 50
+    negativeSpeedRatio: 1
+    deadbandPercent: 0
+    deadTimeSeconds: 0
+    responseTimeSeconds: 0
+    velocityResistance: 77867.25
+    neutralHoldEnabled: 1
+    neutralHoldStiffness: 200000
+    backflowBlockEnabled: 1
+  swing:
+    topicName: /manipulated_swing_lever
+    targetArticulationBody: {fileID: 1801097604}
+    positiveDirectionSign: -1
+    fullLeverTargetSpeedDegPerSecond: 50
+    negativeSpeedRatio: 1
+    deadbandPercent: 0
+    deadTimeSeconds: 0
+    responseTimeSeconds: 0
+    velocityResistance: 10000
+    neutralHoldEnabled: 1
+    neutralHoldStiffness: 200000
+    backflowBlockEnabled: 1
+  commandTimeoutSeconds: 0.2
 --- !u!1001 &8547281186884428085
 PrefabInstance:
   m_ObjectHideFlags: 0
