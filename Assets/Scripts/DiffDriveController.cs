@@ -40,6 +40,12 @@ public class DiffDriveController : MonoBehaviour
     [Tooltip("右の車輪のgameObjectを登録してください（複数登録可能）")]
     public List<GameObject> rightWheels;
 
+    // 履帯の当たり判定で接地する機体（TB20e）用。設定すると車輪（WheelCollider）は使わず、
+    // 左右の速度指令を履帯のベルト速度として渡し、オドメトリもベルト速度から計算する。
+    // 未設定（null）なら従来どおり車輪で走る（他の機体の動作は変わらない）。
+    [Tooltip("履帯で走らせる場合の Tb20eCrawlerTracks（未設定なら車輪で走る）")]
+    public Tb20eCrawlerTracks crawlerTracks;
+
     private OdometryMsg odomMessage;
 
     [Tooltip("ROSトピック名の頭に付与されるロボット名")]
@@ -131,6 +137,15 @@ public class DiffDriveController : MonoBehaviour
         odomMessage.header = new HeaderMsg();
         odomMessage.header.stamp = new TimeMsg();
 
+        // 履帯で走る場合は車輪を使わない（無効にした WheelCollider の回転数は 0 のままなので読まない）。
+        // 左右の間隔は履帯の当たり判定の位置から取る。
+        if (crawlerTracks != null)
+        {
+            tread_half = crawlerTracks.TreadHalf;
+            leftWheels = new List<GameObject>();
+            rightWheels = new List<GameObject>();
+        }
+
         /* Get ArticulationBody-type Components in Left Wheels and Set Parameters for xDrive in each Component */
         foreach (GameObject left in leftWheels)
         {
@@ -159,7 +174,8 @@ public class DiffDriveController : MonoBehaviour
             }
             rightWheelControllers.Add(new PID(pGain, iGain, dGain, 1, torqueLimit, -torqueLimit));
         }
-        tread_half = Mathf.Abs(leftWheels[0].transform.localPosition.x - rightWheels[0].transform.localPosition.x)/2;
+        if (crawlerTracks == null)
+            tread_half = Mathf.Abs(leftWheels[0].transform.localPosition.x - rightWheels[0].transform.localPosition.x)/2;
 
         preprocessedRobotName = Utils.PreprocessNamespace(this.gameObject, robotName);
         preprocessedChildFrameName = Utils.PreprocessNamespace(this.gameObject, childFrameName);
@@ -179,6 +195,15 @@ public class DiffDriveController : MonoBehaviour
         double time = Time.fixedTimeAsDouble;
         double deltaTime = time - previousTime;
 
+        double leftVelMes, rightVelMes;
+        if (crawlerTracks != null)
+        {
+            // 履帯で走る場合: ベルトの速さ（実機の走行モータの回転に相当。地面との滑りは含まない）
+            leftVelMes = crawlerTracks.LeftBeltSpeed;
+            rightVelMes = crawlerTracks.RightBeltSpeed;
+        }
+        else
+        {
         double leftTrackVel = 2.0 * Math.PI * leftMiddleWheel.rpm / 60.0; // Unit is [rad/s]
         double rightTrackVel = 2.0 * Math.PI * rightMiddleWheel.rpm / 60.0; // Unit is [rad/s]
         // Debug.Log("LeftTrackRPM:" + leftMiddleWheel.rpm);
@@ -193,8 +218,9 @@ public class DiffDriveController : MonoBehaviour
         // Debug.Log("RightTrackRadius:"+rightTrackRadius);
 
         /* velocity =  angular velocity[rad/s] * radius[m] */
-        double leftVelMes = leftTrackVel * leftTrackRadius; // Measured Velocity from Left Track. Unit is [m/s]
-        double rightVelMes = rightTrackVel * rightTrackRadius; // Measured Velocity from Right Track. Unit is [m/s]
+        leftVelMes = leftTrackVel * leftTrackRadius; // Measured Velocity from Left Track. Unit is [m/s]
+        rightVelMes = rightTrackVel * rightTrackRadius; // Measured Velocity from Right Track. Unit is [m/s]
+        }
         // Debug.Log("LeftJointVelocity:"+leftVelMes);
         // Debug.Log("RightJointVelocity:"+rightVelMes);
 
@@ -251,6 +277,14 @@ public class DiffDriveController : MonoBehaviour
         if (emergencyStop && emergencyStop.isEmergencyStop) {
             leftVelCmd = 0.0;
             rightVelCmd = 0.0;
+        }
+
+        // 履帯で走る場合は、左右の速度指令をそのままベルトの目標速度にする（車輪の PID は使わない）。
+        if (crawlerTracks != null)
+        {
+            crawlerTracks.SetTrackSpeeds((float)leftVelCmd, (float)rightVelCmd);
+            previousTime = time;
+            return;
         }
 
         /* Set targetVelocity in xDrive in wheels */
