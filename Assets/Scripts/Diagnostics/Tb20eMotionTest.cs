@@ -1,0 +1,262 @@
+// TB20e の「アームだけを動かした時の車体の傾き」と「走行（前進・その場旋回）の速さ」を測る診断用の試験。
+//
+// 目的: 実機ではアームを伸ばし引きしただけでは車体は傾かない（履帯が地面に接したまま）。シミュレータで
+//       前へ傾く原因（サスペンションの沈み、接地の前後範囲、重心）を数値で示し、履帯の当たり判定を
+//       足す前後で同じ手順を比べる。走行は、履帯の当たり判定に替えても ROS の走行指令で前進・旋回できるかを見る。
+// 起動: 押し付け試験と同じく、Tb20ePushTestRunner が要求ファイルにラベルを書いて Play を始める。
+//       Tb20ePushTest.CreateIfRequested がラベルを見て、"_armonly" か "_drive" を含む時はこの部品を作る。
+//       例: Unity -batchmode -nographics -projectPath <OperaSim-PhysX> -executeMethod Tb20ePushTestRunner.Run \
+//             -pushTestLabel before_armonly -logFile <log>
+// 手順:
+//   "_armonly": 2 s 待つ →（"_mid" を含む時だけ、ブーム下げ全開 1.5 s で作業機を低くしてから 1 s 待つ）
+//               → アームを伸ばす（レバー −100%）6 s → 引く（+100%）6 s → レバー 0 で 2 s。ブームは動かさない。
+//               伸び縮みは記録の reach_m（車体中心から刃先までの水平距離）でも確かめられる。
+//   "_drive":   2 s 待つ → 前進 0.5 m/s を 6 s → 停止 2 s → その場旋回 0.5 rad/s（左回り）を 6 s → 停止 2 s。
+//               指令は DiffDriveController が ROS の /<ns>/tracks/cmd_vel を受けた時と同じ処理（ExecuteTwist）へ渡す。
+// 出力: <一時フォルダ>/tb20e_unity_bridge/motion_test_<ラベル>.csv（物理更新ごと）と
+//       motion_test_<ラベル>.summary.txt。終了時に push_test_done を書き、バッチモードならエディタを終了する。
+// 注意: ROS の通信は使わない（つながらない旨のエラーはログに出るが無視してよい）。
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Text;
+using RosMessageTypes.Geometry;
+using UnityEngine;
+
+public class Tb20eMotionTest : MonoBehaviour
+{
+    static readonly string BridgeDir = Path.Combine(Path.GetTempPath(), "tb20e_unity_bridge");
+
+    // 各段の長さ [s]。アームは全速（約 30〜50°/s）で可動域 123° を端から端まで動かせる長さにした。
+    const float SettleSeconds = 2.0f;
+    const float BoomLowerSeconds = 1.5f;
+    const float BoomRestSeconds = 1.0f;
+    const float ArmStrokeSeconds = 6.0f;
+    const float HoldSeconds = 2.0f;
+    // 走行の指令。0.5 m/s は実機の 1 速（2.1 km/h ＝ 0.58 m/s、出典は Tb20eCrawlerTracks.cs の冒頭）より少し遅い値、
+    // 旋回 0.5 rad/s は Scratch の左右クローラ ±0.5 を入れた時の指令（scratch_hci_bridge の command_state.py の換算）。
+    const float DriveSpeed = 0.5f;
+    const float TurnRate = 0.5f;
+    const float DriveSeconds = 6.0f;
+    const float StopSeconds = 2.0f;
+    // 速さは各段の後半この秒数の平均を取る（走り出しの加速を除くため）。
+    const float SteadyWindowSeconds = 3.0f;
+    // ブーム下げは Tb20eLeverController へ直接入れると負のレバー（Tb20ePushTest と同じ約束）。
+    const float BoomDownLever = -100.0f;
+    // アームを伸ばすレバー（ArmOnlyPhase の説明を参照）。
+    const float ArmExtendLever = -100.0f;
+
+    public string label = "run";
+
+    Tb20eLeverController controller;
+    DiffDriveController drive;
+    MethodInfo executeTwist;
+    FieldInfo odomField;
+    Rigidbody chassis;
+    Tb20eBalanceProbe probe;
+    Transform tip, frontWheel, rearWheel;
+    float startTime, frontWheelStartY, rearWheelStartY, chassisStartY, groundY;
+    bool armOnly, lowerBoomFirst;
+    StringBuilder csv;
+    // 要約用: 待機終了時の値と、動作中の最大・最小
+    bool settleCaptured;
+    float pitchAtSettle, comAtSettle, minPitch = float.MaxValue, maxPitch = float.MinValue, minCom = float.MaxValue, maxCom = float.MinValue;
+    string settleSnapshot = "";
+    // 走行の速さを段ごとに積算する（段名 → 合計と数）
+    readonly Dictionary<string, (double speed, double yaw, double odomV, double odomW, double lateral, int n)> steady =
+        new Dictionary<string, (double, double, double, double, double, int)>();
+
+    void Start()
+    {
+        // 1. 対象の部品を探す（Tb20ePushTest と同じ名前）
+        controller = FindObjectOfType<Tb20eLeverController>();
+        chassis = controller.GetComponent<Rigidbody>();
+        drive = controller.GetComponent<DiffDriveController>();
+        // ExecuteTwist と odomMessage は外から呼べない（ROS の購読用）ので、試験だけリフレクションで使う。
+        executeTwist = typeof(DiffDriveController).GetMethod("ExecuteTwist", BindingFlags.NonPublic | BindingFlags.Instance);
+        odomField = typeof(DiffDriveController).GetField("odomMessage", BindingFlags.NonPublic | BindingFlags.Instance);
+        probe = new Tb20eBalanceProbe(controller);
+        tip = FindDeep(controller.transform, "Tip");
+        frontWheel = FindDeep(controller.transform, "left_fornt_wheel_link");
+        rearWheel = FindDeep(controller.transform, "left_rear_wheel_link");
+        armOnly = label.Contains("_armonly");
+        lowerBoomFirst = label.Contains("_mid");
+        frontWheelStartY = frontWheel.position.y;
+        rearWheelStartY = rearWheel.position.y;
+        chassisStartY = chassis.position.y;
+        var terrain = Terrain.activeTerrain;
+        groundY = terrain ? terrain.SampleHeight(chassis.position) + terrain.transform.position.y : float.NaN;
+        startTime = Time.time;
+        csv = new StringBuilder("t,phase,arm_lever,boom_lever,cmd_v,cmd_w,pitch_front_down_deg,tilt_deg,com_fwd_m,com_above_ground_m," +
+                                "boom_deg,arm_deg,reach_m,chassis_dy,front_wheel_dy,rear_wheel_dy,fwd_speed_mps,lateral_speed_mps,yaw_rate_ccw_degps,odom_v,odom_w");
+        foreach (var w in probe.WheelStates()) csv.Append(",comp_" + w.name);
+        csv.AppendLine();
+        Debug.Log($"Tb20eMotionTest[{label}]: start, machine mass={probe.MachineMass()}");
+    }
+
+    void FixedUpdate()
+    {
+        if (csv == null) return;
+        float t = Time.time - startTime;
+        // 2. 時間で段を決め、レバー・走行指令を入れる
+        string phase; float armLever = 0, boomLever = 0, cmdV = 0, cmdW = 0;
+        bool finished = armOnly ? ArmOnlyPhase(t, out phase, out armLever, out boomLever) : DrivePhase(t, out phase, out cmdV, out cmdW);
+        if (finished) { Finish(); return; }
+        SetLever(controller.arm, armLever);
+        SetLever(controller.boom, boomLever);
+        SetLever(controller.bucket, 0);
+        if (!armOnly) SendTwist(cmdV, cmdW);
+
+        // 3. 傾き・重心・速さを記録する
+        float pitch = probe.PitchFrontDownDeg();
+        float com = probe.ComForwardOfSwingAxis();
+        if (phase == "settle")
+        {
+            // 待機の最後の値を基準にする（置いた直後の沈み込みを除くため）
+            pitchAtSettle = pitch; comAtSettle = com;
+        }
+        else
+        {
+            if (!settleCaptured) { settleCaptured = true; settleSnapshot = Snapshot(); }
+            minPitch = Mathf.Min(minPitch, pitch); maxPitch = Mathf.Max(maxPitch, pitch);
+            minCom = Mathf.Min(minCom, com); maxCom = Mathf.Max(maxCom, com);
+        }
+        Vector3 forward = probe.ForwardWorld();
+        Vector3 lateralAxis = Vector3.Cross(Vector3.up, forward).normalized;
+        float fwdSpeed = Vector3.Dot(chassis.velocity, forward);
+        float lateralSpeed = Vector3.Dot(chassis.velocity, lateralAxis);
+        // Unity の y 軸まわりは上から見て時計回りが正なので、ROS の angular.z（左回りが正）に合わせて符号を反転する。
+        float yawRate = -chassis.angularVelocity.y * Mathf.Rad2Deg;
+        var odom = odomField?.GetValue(drive) as RosMessageTypes.Nav.OdometryMsg;
+        double odomV = odom != null ? odom.twist.twist.linear.x : double.NaN;
+        double odomW = odom != null ? odom.twist.twist.angular.z : double.NaN;
+        AccumulateSteady(phase, t, fwdSpeed, yawRate, odomV, odomW, lateralSpeed);
+        var arm = controller.arm.targetArticulationBody;
+        var boom = controller.boom.targetArticulationBody;
+        csv.Append(string.Join(",", F(t), phase, F(armLever), F(boomLever), F(cmdV), F(cmdW), F(pitch), F(probe.TiltFromStartDeg()), F(com),
+            F(probe.MachineCenterOfMass().y - groundY), F(boom.jointPosition[0] * Mathf.Rad2Deg), F(arm.jointPosition[0] * Mathf.Rad2Deg),
+            F(HorizontalReach()), F(chassis.position.y - chassisStartY), F(frontWheel.position.y - frontWheelStartY),
+            F(rearWheel.position.y - rearWheelStartY), F(fwdSpeed), F(lateralSpeed), F(yawRate), F((float)odomV), F((float)odomW)));
+        foreach (var w in probe.WheelStates()) csv.Append("," + F(w.compression));
+        csv.AppendLine();
+    }
+
+    /// <summary>アームだけの試験の段を返す。全段が終わったら true。</summary>
+    bool ArmOnlyPhase(float t, out string phase, out float armLever, out float boomLever)
+    {
+        armLever = 0; boomLever = 0;
+        float boomTime = lowerBoomFirst ? BoomLowerSeconds + BoomRestSeconds : 0;
+        float armStart = SettleSeconds + boomTime;
+        if (t < SettleSeconds) { phase = "settle"; return false; }
+        if (t < SettleSeconds + (lowerBoomFirst ? BoomLowerSeconds : 0)) { phase = "boom_lower"; boomLever = BoomDownLever; return false; }
+        if (t < armStart) { phase = "boom_rest"; return false; }
+        // 初期姿勢のアームは関節角 0°（たたんだ側の限界、可動域 −123〜0°）にあり、Tb20eLeverController へ
+        // 直接入れる −100% で伸び、+100% で引く（2026-12-15 の before_armonly で reach_m の増減から確認）。
+        if (t < armStart + ArmStrokeSeconds) { phase = "arm_extend"; armLever = ArmExtendLever; return false; }
+        if (t < armStart + 2 * ArmStrokeSeconds) { phase = "arm_retract"; armLever = -ArmExtendLever; return false; }
+        if (t < armStart + 2 * ArmStrokeSeconds + HoldSeconds) { phase = "hold"; return false; }
+        phase = "done"; return true;
+    }
+
+    /// <summary>走行試験の段を返す。全段が終わったら true。</summary>
+    bool DrivePhase(float t, out string phase, out float cmdV, out float cmdW)
+    {
+        cmdV = 0; cmdW = 0;
+        float s = SettleSeconds;
+        if (t < s) { phase = "settle"; return false; }
+        if (t < s + DriveSeconds) { phase = "forward"; cmdV = DriveSpeed; return false; }
+        s += DriveSeconds;
+        if (t < s + StopSeconds) { phase = "stop1"; return false; }
+        s += StopSeconds;
+        if (t < s + DriveSeconds) { phase = "pivot"; cmdW = TurnRate; return false; }
+        s += DriveSeconds;
+        if (t < s + StopSeconds) { phase = "stop2"; return false; }
+        phase = "done"; return true;
+    }
+
+    /// <summary>前進・旋回の段の後半（SteadyWindowSeconds）だけ、速さを積算する。</summary>
+    void AccumulateSteady(string phase, float t, float fwdSpeed, float yawRate, double odomV, double odomW, float lateral)
+    {
+        float phaseEnd = SettleSeconds + DriveSeconds + (phase == "pivot" ? DriveSeconds + StopSeconds : 0);
+        if (armOnly || (phase != "forward" && phase != "pivot") || t < phaseEnd - SteadyWindowSeconds) return;
+        steady.TryGetValue(phase, out var acc);
+        steady[phase] = (acc.speed + fwdSpeed, acc.yaw + yawRate, acc.odomV + odomV, acc.odomW + odomW, acc.lateral + lateral, acc.n + 1);
+    }
+
+    /// <summary>ROS の cmd_vel を受けた時と同じ処理へ、前進速度 [m/s] と旋回角速度 [rad/s] を渡す。</summary>
+    void SendTwist(float linear, float angular)
+    {
+        var twist = new TwistMsg();
+        twist.linear.x = linear;
+        twist.angular.z = angular;
+        executeTwist.Invoke(drive, new object[] {twist});
+    }
+
+    /// <summary>待機終了時点の接地・重心・車輪の状態（要約に1回だけ書く）。</summary>
+    string Snapshot()
+    {
+        var text = new StringBuilder();
+        Vector3 com = probe.MachineCenterOfMass();
+        text.AppendLine($"machine_mass_kg={F(probe.MachineMass())} com_world={com.ToString("F3")} com_fwd_of_swing_axis_m={F(probe.ComForwardOfSwingAxis())} " +
+                        $"com_above_ground_m={F(com.y - groundY)} pitch_front_down_deg={F(probe.PitchFrontDownDeg())}");
+        text.Append(probe.WheelSettings());
+        foreach (var w in probe.WheelStates())
+            text.AppendLine($"wheel_state {w.name} compression_m={F(w.compression)} contact_fwd_of_swing_axis_m={F(w.contactForward)}");
+        var crawler = controller.GetComponent<Tb20eCrawlerTracks>();
+        if (crawler != null) text.AppendLine(crawler.Describe());
+        return text.ToString();
+    }
+
+    float HorizontalReach()
+    {
+        var d = tip.position - chassis.position; d.y = 0; return d.magnitude;
+    }
+
+    static void SetLever(Tb20eLeverController.LeverAxis axis, float lever)
+    {
+        axis.latestLeverInput = lever;
+        axis.lastMessageTime = Time.timeAsDouble;
+        axis.hasReceivedMessage = true;
+    }
+
+    void Finish()
+    {
+        if (csv == null) return;
+        Directory.CreateDirectory(BridgeDir);
+        File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.csv"), csv.ToString());
+        var summary = new StringBuilder($"label={label}\n");
+        summary.Append(settleSnapshot);
+        if (armOnly)
+        {
+            summary.AppendLine($"pitch_at_settle_deg={F(pitchAtSettle)} pitch_min_deg={F(minPitch)} pitch_max_deg={F(maxPitch)} " +
+                               $"pitch_change_max_deg={F(Mathf.Max(maxPitch - pitchAtSettle, pitchAtSettle - minPitch))}");
+            summary.AppendLine($"com_fwd_at_settle_m={F(comAtSettle)} com_fwd_min_m={F(minCom)} com_fwd_max_m={F(maxCom)}");
+        }
+        foreach (var kv in steady)
+        {
+            var a = kv.Value;
+            summary.AppendLine($"{kv.Key}: mean_fwd_speed_mps={F((float)(a.speed / a.n))} mean_lateral_speed_mps={F((float)(a.lateral / a.n))} " +
+                               $"mean_yaw_rate_ccw_degps={F((float)(a.yaw / a.n))} mean_odom_v={F((float)(a.odomV / a.n))} " +
+                               $"mean_odom_w_degps={F((float)(a.odomW / a.n * Mathf.Rad2Deg))} samples={a.n}");
+        }
+        File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.summary.txt"), summary.ToString());
+        File.WriteAllText(Path.Combine(BridgeDir, "push_test_done"), label);
+        Debug.Log("Tb20eMotionTest:\n" + summary);
+        csv = null;
+        enabled = false;
+#if UNITY_EDITOR
+        // Tb20ePushTest と同じ理由（Play 終了後の待ちが動かないことがある）で、バッチモードではここで終了する。
+        if (Application.isBatchMode) UnityEditor.EditorApplication.Exit(0);
+#endif
+    }
+
+    static Transform FindDeep(Transform root, string name)
+    {
+        foreach (var t in root.GetComponentsInChildren<Transform>(true))
+            if (t.name == name) return t;
+        return null;
+    }
+
+    static string F(float v) => v.ToString("0.#####", CultureInfo.InvariantCulture);
+}

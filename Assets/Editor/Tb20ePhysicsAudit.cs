@@ -6,6 +6,7 @@
 //   Unity -batchmode -nographics -quit -projectPath <OperaSim-PhysX> \
 //         -executeMethod Tb20ePhysicsAudit.DumpSimpleScene -logFile <log>
 //   メニュー「Tools/TB20e/物理設定を書き出す」からも実行できる（今開いているシーンが対象）。
+//   -auditScene HttpScene を付けると HttpScene を書き出す（既定は SimpleScene）。
 // 出力: <一時フォルダ>/tb20e_unity_bridge/physics_audit.txt（上書き）。シーンは変更しない。
 using System.IO;
 using System.Linq;
@@ -21,8 +22,13 @@ public static class Tb20ePhysicsAudit
     /// <summary>バッチモード用。SimpleScene を開いて書き出す。</summary>
     public static void DumpSimpleScene()
     {
-        Debug.Log("Tb20ePhysicsAudit: opening " + ScenePath);
-        EditorSceneManager.OpenScene(ScenePath, OpenSceneMode.Single);
+        // -auditScene <名前> で別のシーンを選べる（HttpScene の変更前後を比べるため）。
+        var args = System.Environment.GetCommandLineArgs();
+        var scenePath = ScenePath;
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i] == "-auditScene") scenePath = $"Assets/Scenes/{args[i + 1]}.unity";
+        Debug.Log("Tb20ePhysicsAudit: opening " + scenePath);
+        EditorSceneManager.OpenScene(scenePath, OpenSceneMode.Single);
         Debug.Log("Tb20ePhysicsAudit: scene opened");
         DumpOpenScene();
     }
@@ -48,7 +54,10 @@ public static class Tb20ePhysicsAudit
             text.AppendLine($"root: {PathOf(root)}");
             Walk(root, 0, text);
         }
-        // 3. シーン内のすべての剛体（仮置きの重りを探すため、TB20e の外も含める）
+        // 3. 地形の当たり判定の摩擦材（履帯との摩擦は両者の組み合わせで決まるため）
+        foreach (var terrainCollider in Object.FindObjectsOfType<TerrainCollider>(true))
+            text.AppendLine($"terrain collider {PathOf(terrainCollider.transform)} material={(terrainCollider.sharedMaterial ? terrainCollider.sharedMaterial.name : "none（既定 0.6/0.6 Average）")}{ColliderDetail(terrainCollider)}");
+        // 4. シーン内のすべての剛体（仮置きの重りを探すため、TB20e の外も含める）
         text.AppendLine("--- all rigidbodies / articulation bodies in scene ---");
         foreach (var rb in Object.FindObjectsOfType<Rigidbody>(true))
             text.AppendLine($"RB mass={rb.mass} kinematic={rb.isKinematic} active={rb.gameObject.activeInHierarchy} pos={rb.transform.position} {PathOf(rb.transform)}");
@@ -67,6 +76,8 @@ public static class Tb20ePhysicsAudit
         var line = new StringBuilder(new string(' ', depth * 2) + t.name);
         if (!t.gameObject.activeSelf) line.Append(" [inactive]");
         line.Append($" localPos={t.localPosition}");
+        // 回転は 0 以外の時だけ書く（部品の前後・左右の向きを確かめるため。全行に書くと読みにくい）。
+        if (t.localRotation != Quaternion.identity) line.Append($" localRot={t.localEulerAngles}");
         var rb = t.GetComponent<Rigidbody>();
         if (rb) line.Append($" | RB mass={rb.mass} com={rb.centerOfMass} kinematic={rb.isKinematic} gravity={rb.useGravity}");
         var ab = t.GetComponent<ArticulationBody>();
@@ -84,11 +95,32 @@ public static class Tb20ePhysicsAudit
             line.Append($" | {joint.GetType().Name}(to={(joint.connectedBody ? PathOf(joint.connectedBody.transform) : joint.connectedArticulationBody ? PathOf(joint.connectedArticulationBody.transform) : "world")}, break={joint.breakForce})");
         var colliders = t.GetComponents<Collider>();
         if (colliders.Length > 0)
-            line.Append(" | col=" + string.Join(",", colliders.Select(c => c.GetType().Name + (c.enabled ? "" : "(off)") + (c.isTrigger ? "(trigger)" : ""))));
+            line.Append(" | col=" + string.Join(",", colliders.Select(c => c.GetType().Name + (c.enabled ? "" : "(off)") + (c.isTrigger ? "(trigger)" : "") + ColliderDetail(c))));
         var scripts = t.GetComponents<MonoBehaviour>().Where(m => m != null).Select(m => m.GetType().Name).ToArray();
         if (scripts.Length > 0) line.Append(" | scripts=" + string.Join(",", scripts));
         text.AppendLine(line.ToString());
         foreach (Transform child in t) Walk(child, depth + 1, text);
+    }
+
+    /// <summary>
+    /// 接地と摩擦に関わるコライダーの詳細（寸法・摩擦材・車輪のサスペンション）を短い文字列にする。
+    /// 履帯の当たり判定を足す前後で、車輪の設定と車体の箱が地面に届くかを比べるために使う。
+    /// 対象外の種類（メッシュの形状など）は空文字を返す。
+    /// </summary>
+    static string ColliderDetail(Collider c)
+    {
+        var text = new StringBuilder();
+        if (c is BoxCollider box) text.Append($"[center={box.center} size={box.size}]");
+        if (c is MeshCollider mesh) text.Append($"[mesh={(mesh.sharedMesh ? mesh.sharedMesh.name : "none")} convex={mesh.convex} modifiable={mesh.hasModifiableContacts}]");
+        if (c is WheelCollider wheel)
+        {
+            var spring = wheel.suspensionSpring;
+            text.Append($"[r={wheel.radius} center={wheel.center} suspDist={wheel.suspensionDistance} spring={spring.spring} damper={spring.damper} " +
+                        $"target={spring.targetPosition} wheelMass={wheel.mass} fwdStiff={wheel.forwardFriction.stiffness} sideStiff={wheel.sidewaysFriction.stiffness}]");
+        }
+        var material = c.sharedMaterial;
+        if (material) text.Append($"[mat={material.name} us={material.staticFriction} ud={material.dynamicFriction} combine={material.frictionCombine}]");
+        return text.ToString();
     }
 
     static string PathOf(Transform t)
