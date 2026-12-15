@@ -13,6 +13,12 @@
 //               伸び縮みは記録の reach_m（車体中心から刃先までの水平距離）でも確かめられる。
 //   "_drive":   2 s 待つ → 前進 0.5 m/s を 6 s → 停止 2 s → その場旋回 0.5 rad/s（左回り）を 6 s → 停止 2 s。
 //               指令は DiffDriveController が ROS の /<ns>/tracks/cmd_vel を受けた時と同じ処理（ExecuteTwist）へ渡す。
+//   "_swing":   2 s 待つ → 旋回レバー 50%（10°/s。回帰試験の guard と同じ速さ）で 40° 回したらレバー 0 → 4 s 保つ。
+//               レバーを戻した後の行き過ぎと、下部走行体（車体）のヨーの回り方を見る。
+//   "_passive": レバー・走行指令に一切触れず、PassiveSeconds の間、傾きと旋回角だけを記録する
+//               （ROS の bringup から操作している最中の比較用。画面ありの Unity で使う）。
+//   "_wheels" を併せて付けると、Play 開始時に履帯の当たり判定を外して車輪（WheelCollider）に戻し、
+//               車体の重心も自動計算に戻す（Tb20eCrawlerSetup を当てる前と同じ接地で比べるため）。
 // 出力: <一時フォルダ>/tb20e_unity_bridge/motion_test_<ラベル>.csv（物理更新ごと）と
 //       motion_test_<ラベル>.summary.txt。終了時に push_test_done を書き、バッチモードならエディタを終了する。
 // 注意: ROS の通信は使わない（つながらない旨のエラーはログに出るが無視してよい）。
@@ -44,6 +50,12 @@ public class Tb20eMotionTest : MonoBehaviour
     const float SteadyWindowSeconds = 3.0f;
     // ブーム下げは Tb20eLeverController へ直接入れると負のレバー（Tb20ePushTest と同じ約束）。
     const float BoomDownLever = -100.0f;
+    // 旋回試験: 回帰試験の guard が 10°/s で 40° 回した時に行き過ぎが出たので、同じ条件にする。
+    const float SwingTargetDeg = 40.0f;
+    const float SwingSpeedDegPerSecond = 10.0f;
+    const float SwingTimeoutSeconds = 8.0f;
+    // 記録だけのモードの長さ [s]。ROS 側の操作を1回流すのに足りる長さ。
+    const float PassiveSeconds = 300.0f;
     // アームを伸ばすレバー（ArmOnlyPhase の説明を参照）。
     const float ArmExtendLever = -100.0f;
 
@@ -57,7 +69,9 @@ public class Tb20eMotionTest : MonoBehaviour
     Tb20eBalanceProbe probe;
     Transform tip, frontWheel, rearWheel;
     float startTime, frontWheelStartY, rearWheelStartY, chassisStartY, groundY;
-    bool armOnly, lowerBoomFirst;
+    bool armOnly, lowerBoomFirst, swingTest, passive;
+    // 旋回試験の状態: 開始時の旋回角・車体ヨー [deg]、レバーを戻した時刻と角度、戻した後の最大の行き過ぎ
+    float swingStartDeg, chassisYawStartDeg, swingReleaseTime = -1, swingAtRelease, swingMaxAfterRelease;
     StringBuilder csv;
     // 要約用: 待機終了時の値と、動作中の最大・最小
     bool settleCaptured;
@@ -66,6 +80,30 @@ public class Tb20eMotionTest : MonoBehaviour
     // 走行の速さを段ごとに積算する（段名 → 合計と数）
     readonly Dictionary<string, (double speed, double yaw, double odomV, double odomW, double lateral, int n)> steady =
         new Dictionary<string, (double, double, double, double, double, int)>();
+
+    /// <summary>
+    /// ラベルに "_wheels" を含む時だけ、接地を履帯から車輪へ戻す（比較用）。各部品の Start より前に呼ぶこと
+    /// （DiffDriveController.Start が crawlerTracks を見て車輪の準備を省くため）。Tb20ePushTest.CreateIfRequested
+    /// （AfterSceneLoad＝Start より前）から、この部品を作る前に呼ばれる。AddComponent すると Awake が
+    /// label の代入より先に走るので、Awake では判定できない。
+    /// </summary>
+    public static void RevertToWheelsIfRequested(string requestedLabel)
+    {
+        if (!requestedLabel.Contains("_wheels")) return;
+        var lever = FindObjectOfType<Tb20eLeverController>();
+        var crawler = lever.GetComponent<Tb20eCrawlerTracks>();
+        if (crawler != null)
+        {
+            foreach (var c in crawler.leftTrack) c.enabled = false;
+            foreach (var c in crawler.rightTrack) c.enabled = false;
+            crawler.enabled = false;
+        }
+        var diffDrive = lever.GetComponent<DiffDriveController>();
+        if (diffDrive != null) diffDrive.crawlerTracks = null;
+        foreach (var wheel in lever.GetComponentsInChildren<WheelCollider>(true)) wheel.enabled = true;
+        lever.GetComponent<Rigidbody>().automaticCenterOfMass = true;
+        Debug.Log("Tb20eMotionTest: 履帯を外して車輪の接地に戻した（比較用）");
+    }
 
     void Start()
     {
@@ -81,6 +119,10 @@ public class Tb20eMotionTest : MonoBehaviour
         frontWheel = FindDeep(controller.transform, "left_fornt_wheel_link");
         rearWheel = FindDeep(controller.transform, "left_rear_wheel_link");
         armOnly = label.Contains("_armonly");
+        swingTest = label.Contains("_swing");
+        passive = label.Contains("_passive");
+        swingStartDeg = controller.swing.targetArticulationBody.jointPosition[0] * Mathf.Rad2Deg;
+        chassisYawStartDeg = chassis.rotation.eulerAngles.y;
         lowerBoomFirst = label.Contains("_mid");
         frontWheelStartY = frontWheel.position.y;
         rearWheelStartY = rearWheel.position.y;
@@ -89,7 +131,8 @@ public class Tb20eMotionTest : MonoBehaviour
         groundY = terrain ? terrain.SampleHeight(chassis.position) + terrain.transform.position.y : float.NaN;
         startTime = Time.time;
         csv = new StringBuilder("t,phase,arm_lever,boom_lever,cmd_v,cmd_w,pitch_front_down_deg,tilt_deg,com_fwd_m,com_above_ground_m," +
-                                "boom_deg,arm_deg,reach_m,chassis_dy,front_wheel_dy,rear_wheel_dy,fwd_speed_mps,lateral_speed_mps,yaw_rate_ccw_degps,odom_v,odom_w");
+                                "boom_deg,arm_deg,reach_m,chassis_dy,front_wheel_dy,rear_wheel_dy,fwd_speed_mps,lateral_speed_mps,yaw_rate_ccw_degps,odom_v,odom_w," +
+                                "swing_from_start_deg,chassis_yaw_from_start_deg");
         foreach (var w in probe.WheelStates()) csv.Append(",comp_" + w.name);
         csv.AppendLine();
         Debug.Log($"Tb20eMotionTest[{label}]: start, machine mass={probe.MachineMass()}");
@@ -101,12 +144,25 @@ public class Tb20eMotionTest : MonoBehaviour
         float t = Time.time - startTime;
         // 2. 時間で段を決め、レバー・走行指令を入れる
         string phase; float armLever = 0, boomLever = 0, cmdV = 0, cmdW = 0;
-        bool finished = armOnly ? ArmOnlyPhase(t, out phase, out armLever, out boomLever) : DrivePhase(t, out phase, out cmdV, out cmdW);
-        if (finished) { Finish(); return; }
-        SetLever(controller.arm, armLever);
-        SetLever(controller.boom, boomLever);
-        SetLever(controller.bucket, 0);
-        if (!armOnly) SendTwist(cmdV, cmdW);
+        float swingLever = 0;
+        if (passive)
+        {
+            // ROS の操作を邪魔しないよう、レバーには何も入れない
+            if (t >= PassiveSeconds) { Finish(); return; }
+            phase = "passive";
+        }
+        else
+        {
+            bool finished = swingTest ? SwingPhase(t, out phase, out swingLever)
+                          : armOnly ? ArmOnlyPhase(t, out phase, out armLever, out boomLever)
+                          : DrivePhase(t, out phase, out cmdV, out cmdW);
+            if (finished) { Finish(); return; }
+            SetLever(controller.arm, armLever);
+            SetLever(controller.boom, boomLever);
+            SetLever(controller.bucket, 0);
+            SetLever(controller.swing, swingLever);
+            if (!armOnly && !swingTest) SendTwist(cmdV, cmdW);
+        }
 
         // 3. 傾き・重心・速さを記録する
         float pitch = probe.PitchFrontDownDeg();
@@ -137,7 +193,8 @@ public class Tb20eMotionTest : MonoBehaviour
         csv.Append(string.Join(",", F(t), phase, F(armLever), F(boomLever), F(cmdV), F(cmdW), F(pitch), F(probe.TiltFromStartDeg()), F(com),
             F(probe.MachineCenterOfMass().y - groundY), F(boom.jointPosition[0] * Mathf.Rad2Deg), F(arm.jointPosition[0] * Mathf.Rad2Deg),
             F(HorizontalReach()), F(chassis.position.y - chassisStartY), F(frontWheel.position.y - frontWheelStartY),
-            F(rearWheel.position.y - rearWheelStartY), F(fwdSpeed), F(lateralSpeed), F(yawRate), F((float)odomV), F((float)odomW)));
+            F(rearWheel.position.y - rearWheelStartY), F(fwdSpeed), F(lateralSpeed), F(yawRate), F((float)odomV), F((float)odomW),
+            F(SwingFromStartDeg()), F(Mathf.DeltaAngle(chassisYawStartDeg, chassis.rotation.eulerAngles.y))));
         foreach (var w in probe.WheelStates()) csv.Append("," + F(w.compression));
         csv.AppendLine();
     }
@@ -157,6 +214,30 @@ public class Tb20eMotionTest : MonoBehaviour
         if (t < armStart + 2 * ArmStrokeSeconds) { phase = "arm_retract"; armLever = -ArmExtendLever; return false; }
         if (t < armStart + 2 * ArmStrokeSeconds + HoldSeconds) { phase = "hold"; return false; }
         phase = "done"; return true;
+    }
+
+    /// <summary>開始時からの旋回角の変化の大きさ [deg]（回した向きを正）。</summary>
+    float SwingFromStartDeg() => Mathf.Abs(controller.swing.targetArticulationBody.jointPosition[0] * Mathf.Rad2Deg - swingStartDeg);
+
+    /// <summary>旋回試験の段を返す。40° 回したらレバーを戻し、戻した後の最大角を記録する。全段が終わったら true。</summary>
+    bool SwingPhase(float t, out string phase, out float swingLever)
+    {
+        swingLever = 0;
+        float swing = SwingFromStartDeg();
+        if (t < SettleSeconds) { phase = "settle"; return false; }
+        if (swingReleaseTime < 0)
+        {
+            if (swing < SwingTargetDeg && t < SettleSeconds + SwingTimeoutSeconds)
+            {
+                phase = "swing";
+                swingLever = 100f * SwingSpeedDegPerSecond / controller.swing.fullLeverTargetSpeedDegPerSecond;
+                return false;
+            }
+            swingReleaseTime = t; swingAtRelease = swing; swingMaxAfterRelease = swing;
+        }
+        swingMaxAfterRelease = Mathf.Max(swingMaxAfterRelease, swing);
+        phase = "hold";
+        return t >= swingReleaseTime + HoldSeconds * 2;
     }
 
     /// <summary>走行試験の段を返す。全段が終わったら true。</summary>
@@ -227,6 +308,14 @@ public class Tb20eMotionTest : MonoBehaviour
         File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.csv"), csv.ToString());
         var summary = new StringBuilder($"label={label}\n");
         summary.Append(settleSnapshot);
+        if (swingTest)
+        {
+            float finalSwing = SwingFromStartDeg();
+            summary.AppendLine($"swing_at_release_deg={F(swingAtRelease)} swing_max_after_release_deg={F(swingMaxAfterRelease)} " +
+                               $"swing_final_deg={F(finalSwing)} overshoot_max_deg={F(swingMaxAfterRelease - swingAtRelease)} " +
+                               $"overshoot_final_deg={F(finalSwing - swingAtRelease)} release_time_s={F(swingReleaseTime)} " +
+                               $"chassis_yaw_change_deg={F(Mathf.DeltaAngle(chassisYawStartDeg, chassis.rotation.eulerAngles.y))}");
+        }
         if (armOnly)
         {
             summary.AppendLine($"pitch_at_settle_deg={F(pitchAtSettle)} pitch_min_deg={F(minPitch)} pitch_max_deg={F(maxPitch)} " +

@@ -13,7 +13,8 @@
 //       "_folded" を含む → アームを伸ばさず、折りたたんだ姿勢のままブームを下げる。
 //       "_nobox" を含む → 箱を置かない。刃先の下に置く箱は、折りたたみ姿勢では機体と重なって出現し、
 //       めり込みの押し戻しで機体が跳ねる（2026-12-14 に確認）ので、その姿勢では "_nobox" と組み合わせる。
-//       "_armonly" か "_drive" を含む → この試験ではなく Tb20eMotionTest（アームだけ・走行の試験）を作る。
+//       "_armonly"・"_drive"・"_swing"・"_passive" を含む → この試験ではなく Tb20eMotionTest（アームだけ・走行・
+//       旋回の試験、記録だけ）を作る。
 // 出力: <一時フォルダ>/tb20e_unity_bridge/push_test_<ラベル>.csv（物理更新ごと）と
 //       push_test_<ラベル>.summary.txt。終了時に push_test_done を書き、バッチモードならエディタを終了する。
 // 注意: ROS からのレバー指令の代わりに、Tb20eLeverController の内部フィールドへ直接レバー量を入れる。
@@ -70,8 +71,10 @@ public class Tb20ePushTest : MonoBehaviour
         File.Delete(RequestPath);
         if (string.IsNullOrEmpty(requestedLabel)) requestedLabel = "run";
         // アームだけ・走行の試験は同じ起動役（Tb20ePushTestRunner）から流すので、ラベルで振り分ける。
-        if (requestedLabel.Contains("_armonly") || requestedLabel.Contains("_drive"))
+        if (requestedLabel.Contains("_armonly") || requestedLabel.Contains("_drive") || requestedLabel.Contains("_swing")
+            || requestedLabel.Contains("_passive"))
         {
+            Tb20eMotionTest.RevertToWheelsIfRequested(requestedLabel);
             new GameObject("Tb20eMotionTest").AddComponent<Tb20eMotionTest>().label = requestedLabel;
             return;
         }
