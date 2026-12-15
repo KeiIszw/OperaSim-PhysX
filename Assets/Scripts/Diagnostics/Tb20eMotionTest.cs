@@ -56,6 +56,8 @@ public class Tb20eMotionTest : MonoBehaviour
     const float SwingTimeoutSeconds = 8.0f;
     // 記録だけのモードの長さ [s]。ROS 側の操作を1回流すのに足りる長さ。
     const float PassiveSeconds = 300.0f;
+    // 無操作静止試験の長さ [s]。車体のドリフト・揺れとブレード下がりを確認する。
+    const float IdleSeconds = 10.0f;
     // アームを伸ばすレバー（ArmOnlyPhase の説明を参照）。
     const float ArmExtendLever = -100.0f;
 
@@ -69,7 +71,10 @@ public class Tb20eMotionTest : MonoBehaviour
     Tb20eBalanceProbe probe;
     Transform tip, frontWheel, rearWheel;
     float startTime, frontWheelStartY, rearWheelStartY, chassisStartY, groundY;
-    bool armOnly, lowerBoomFirst, swingTest, passive;
+    bool armOnly, lowerBoomFirst, swingTest, passive, idleTest;
+    ArticulationBody bladeBody;
+    Vector3 chassisStartPos;
+    float idleMaxDriftM, idleMaxTiltDeg, idleMaxYawDeg, bladeMinDeg = float.MaxValue, bladeMaxDeg = float.MinValue, bladeFinalDeg;
     // 旋回試験の状態: 開始時の旋回角・車体ヨー [deg]、レバーを戻した時刻と角度、戻した後の最大の行き過ぎ
     float swingStartDeg, chassisYawStartDeg, swingReleaseTime = -1, swingAtRelease, swingMaxAfterRelease;
     StringBuilder csv;
@@ -121,6 +126,10 @@ public class Tb20eMotionTest : MonoBehaviour
         armOnly = label.Contains("_armonly");
         swingTest = label.Contains("_swing");
         passive = label.Contains("_passive");
+        idleTest = label.Contains("_idle");
+        var bladeTf = FindDeep(controller.transform, "blade_link");
+        bladeBody = bladeTf != null ? bladeTf.GetComponent<ArticulationBody>() : null;
+        chassisStartPos = chassis.position;
         swingStartDeg = controller.swing.targetArticulationBody.jointPosition[0] * Mathf.Rad2Deg;
         chassisYawStartDeg = chassis.rotation.eulerAngles.y;
         lowerBoomFirst = label.Contains("_mid");
@@ -145,11 +154,11 @@ public class Tb20eMotionTest : MonoBehaviour
         // 2. 時間で段を決め、レバー・走行指令を入れる
         string phase; float armLever = 0, boomLever = 0, cmdV = 0, cmdW = 0;
         float swingLever = 0;
-        if (passive)
+        if (passive || idleTest)
         {
-            // ROS の操作を邪魔しないよう、レバーには何も入れない
-            if (t >= PassiveSeconds) { Finish(); return; }
-            phase = "passive";
+            // ROS の操作や無操作状態を再現するため、レバー・走行指令には何も入れない
+            if (t >= (idleTest ? IdleSeconds : PassiveSeconds)) { Finish(); return; }
+            phase = idleTest ? "idle" : "passive";
         }
         else
         {
@@ -188,6 +197,20 @@ public class Tb20eMotionTest : MonoBehaviour
         double odomV = odom != null ? odom.twist.twist.linear.x : double.NaN;
         double odomW = odom != null ? odom.twist.twist.angular.z : double.NaN;
         AccumulateSteady(phase, t, fwdSpeed, yawRate, odomV, odomW, lateralSpeed);
+        if (idleTest)
+        {
+            Vector3 dp = chassis.position - chassisStartPos;
+            dp.y = 0f;
+            idleMaxDriftM = Mathf.Max(idleMaxDriftM, dp.magnitude);
+            idleMaxTiltDeg = Mathf.Max(idleMaxTiltDeg, probe.TiltFromStartDeg());
+            idleMaxYawDeg = Mathf.Max(idleMaxYawDeg, Mathf.Abs(Mathf.DeltaAngle(chassisYawStartDeg, chassis.rotation.eulerAngles.y)));
+            if (bladeBody != null && bladeBody.jointPosition.dofCount > 0)
+            {
+                bladeFinalDeg = bladeBody.jointPosition[0] * Mathf.Rad2Deg;
+                bladeMinDeg = Mathf.Min(bladeMinDeg, bladeFinalDeg);
+                bladeMaxDeg = Mathf.Max(bladeMaxDeg, bladeFinalDeg);
+            }
+        }
         var arm = controller.arm.targetArticulationBody;
         var boom = controller.boom.targetArticulationBody;
         csv.Append(string.Join(",", F(t), phase, F(armLever), F(boomLever), F(cmdV), F(cmdW), F(pitch), F(probe.TiltFromStartDeg()), F(com),
@@ -315,6 +338,14 @@ public class Tb20eMotionTest : MonoBehaviour
                                $"swing_final_deg={F(finalSwing)} overshoot_max_deg={F(swingMaxAfterRelease - swingAtRelease)} " +
                                $"overshoot_final_deg={F(finalSwing - swingAtRelease)} release_time_s={F(swingReleaseTime)} " +
                                $"chassis_yaw_change_deg={F(Mathf.DeltaAngle(chassisYawStartDeg, chassis.rotation.eulerAngles.y))}");
+        }
+        if (idleTest)
+        {
+            Vector3 dpFinal = chassis.position - chassisStartPos;
+            dpFinal.y = 0f;
+            summary.AppendLine($"idle_drift_max_m={F(idleMaxDriftM)} idle_drift_final_m={F(dpFinal.magnitude)} " +
+                               $"idle_tilt_max_deg={F(idleMaxTiltDeg)} idle_yaw_max_deg={F(idleMaxYawDeg)} " +
+                               $"blade_min_deg={F(bladeMinDeg)} blade_max_deg={F(bladeMaxDeg)} blade_final_deg={F(bladeFinalDeg)}");
         }
         if (armOnly)
         {

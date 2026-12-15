@@ -66,6 +66,12 @@ public static class Tb20ePhysicsCalibration
     const float BoomTorqueRatioToArm = 1.3f;
     // バケット関節から刃先までの距離 [m]。SimpleScene の Tip で 2026-12-14 に測った値。
     const float BucketTipRadiusMeasured = 0.496f;
+    // ブレード（blade_link: 70 kg、重心腕長約 0.88 m → 自重トルク約 604 N·m）の保持設定。
+    // 元の k=5000・c=50 のままだと自重で約 6.9° 下がって地面へ当たり、無操作でも車体が揺れて動いてしまう。
+    // 臨界減衰付近（I≈54 kg·m² に対し 2*sqrt(k*I)≈6600）を上回る c=10000 と k=200000 で位置を保持する。
+    const float BladeHoldStiffness = 200000f;
+    const float BladeHoldDamping = 10000f;
+    const float BladeHoldForceLimit = 100000f;
 
     /// <summary>バッチモード用。2つのシーンに適用して保存する。</summary>
     public static void ApplyToScenes()
@@ -158,6 +164,20 @@ public static class Tb20ePhysicsCalibration
         SetAxis(controller.arm, armTorque, report, "arm");
         SetAxis(controller.bucket, bucketTorque, report, "bucket");
         EditorUtility.SetDirty(controller);
+
+        // 5. ブレードの保持剛性: 質量を 70 kg へ増やした分、自重で下がって地面に当たらないよう保持を強める
+        var blade = FindDeep(root, "blade_link")?.GetComponent<ArticulationBody>();
+        if (blade != null)
+        {
+            Undo.RecordObject(blade, "TB20e blade drive");
+            var drive = blade.xDrive;
+            report.AppendLine($"blade_link drive: k={drive.stiffness}->{BladeHoldStiffness}, c={drive.damping}->{BladeHoldDamping}, fmax={drive.forceLimit}->{BladeHoldForceLimit}");
+            drive.stiffness = BladeHoldStiffness;
+            drive.damping = BladeHoldDamping;
+            drive.forceLimit = BladeHoldForceLimit;
+            blade.xDrive = drive;
+            EditorUtility.SetDirty(blade);
+        }
     }
 
     /// <summary>1軸の最大トルク（forceLimit）と、そこへ全速の SpeedDroopAtMaxTorque 遅れで達する速度係数を設定する。</summary>

@@ -6811,9 +6811,9 @@ ArticulationBody:
   m_XDrive:
     lowerLimit: -30
     upperLimit: 15
-    stiffness: 5000
-    damping: 50
-    forceLimit: 16000
+    stiffness: 200000
+    damping: 10000
+    forceLimit: 100000
     target: 0
     targetVelocity: 0
     driveType: 0

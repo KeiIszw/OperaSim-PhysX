@@ -72,7 +72,7 @@ public class Tb20ePushTest : MonoBehaviour
         if (string.IsNullOrEmpty(requestedLabel)) requestedLabel = "run";
         // アームだけ・走行の試験は同じ起動役（Tb20ePushTestRunner）から流すので、ラベルで振り分ける。
         if (requestedLabel.Contains("_armonly") || requestedLabel.Contains("_drive") || requestedLabel.Contains("_swing")
-            || requestedLabel.Contains("_passive"))
+            || requestedLabel.Contains("_passive") || requestedLabel.Contains("_idle"))
         {
             Tb20eMotionTest.RevertToWheelsIfRequested(requestedLabel);
             new GameObject("Tb20eMotionTest").AddComponent<Tb20eMotionTest>().label = requestedLabel;
