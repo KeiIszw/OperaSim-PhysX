@@ -1,0 +1,456 @@
+// TB20e で「土を掘ってから上部旋回体を旋回させた時の車体のロール（左右の傾き）」を測る診断用の試験。
+//
+// 目的: 掘削後に旋回すると車体がロール方向に揺れる、という報告（2026-12-16）を自動で再現し、
+//       原因の候補（旋回の加減速、旋回軸の駆動、バケット内の土の粒、履帯の接地など）を
+//       1 つずつ変えた比較で切り分ける。修正前後の比較にも同じ手順を使う。
+// 起動: 押し付け試験と同じく、Tb20ePushTestRunner が要求ファイルにラベルを書いて Play を始める。
+//       Tb20ePushTest.CreateIfRequested がラベルに "_digswing" を含む時にこの部品を作る。
+//       例: Unity -batchmode -nographics -projectPath <OperaSim-PhysX> -executeMethod Tb20ePushTestRunner.Run \
+//             -pushTestLabel before_digswing -logFile <log>
+//       土なし（掘削オフ）で比べる時は、起動前に <一時フォルダ>/tb20e_unity_bridge/soil_mode に "rigid" と書く
+//       （Tb20eSoilModeSwitch）。
+// 手順: 2 s 待つ → アームを伸ばす（刃先の水平距離 DigReachMeters まで、最大 3 s）
+//       → ブームを下げる（刃先が地表から DigDepthMeters 下に届くまで、最大 4 s）
+//       → アームを引きながらバケットを巻き込む 3 s（ここで土の粒がバケットに入る）
+//       → ブームを上げる 2.5 s → 1 s 待つ
+//       → 旋回レバー SwingLeverPercent で SwingTargetDeg 回したらレバー 0 → HoldAfterReleaseSeconds 保つ。
+//       旋回レバーは 0 → 100% → 0 の階段で入れる（けいさんがキーボードの A/D で操作した時と同じ入れ方）。
+// ラベルで足せる比較用の指定（1 つずつ変えて原因を切り分けるため）:
+//   "_dropsoil"     旋回を始める直前に土の粒をすべて消す（姿勢と地形はそのまま、バケットの荷だけをなくす）。
+//   "_resp<秒>"     旋回軸の responseTimeSeconds（流量の一次遅れ）をこの値にする。例: "_resp0.5"。
+//   "_swk<値>"      旋回軸の neutralHoldStiffness（中立保持の位置ゲイン）をこの値にする。例: "_swk200000"。
+//   "_swc<値>"      旋回軸の velocityResistance（速度駆動の係数＝xDrive.damping）をこの値にする。例: "_swc50000"。
+//   "_swf<N·m>"     旋回軸の xDrive.forceLimit（駆動・中立保持・逆流防止の力の上限）をこの値にする。例: "_swf2600"。
+//   "_lever<%>"     旋回レバーの量 [%]。既定 100。
+//   "_boomup<秒>"   掘削後にブームを上げる時間 [s]。既定 2.5。0 にするとバケットを土に入れたまま旋回する
+//                   （掘ってすぐ旋回した時、刃先が地面に掛かったまま横へ引きずる状況）。
+//   "_curl<秒>"     アームを引きながらバケットを巻き込む時間 [s]。既定 3。"_curl0_boomup0" で、刃先を土に
+//                   入れた直後のまま旋回する（土に刺さったバケットを横へ振る状況）。
+//   "_cycles<回>"   掘削→旋回→放土（バケットを開く）→旋回で戻す、を（回−1）回くり返してから、最後の掘削→旋回を測る。
+//                   画面で何度も掘った時のように、こぼれた土の粒が地形へ戻って機体の周りの地面が変わった状態で比べる。
+//   "_nodeposit"    バケットから 1.9 m より離れた土の粒を、地形へ戻る前に消す。SoilParticleSettings は粒が
+//                   バケットから 2 m 以上離れて止まると地形へ戻す（ModifyTerrain で高さを足す）ので、こぼれた土で
+//                   機体の周りの地面が盛り上がる影響だけを外して比べられる。
+//   "_depositall"   SoilParticleSettings.excludeDepositUnderBodies を false にする（機体の下にもこぼれた土を盛る、
+//                   対策前の動作）。対策の有無を同じコードで比べるため。
+//   "_bucketrev"    巻き込みのバケットレバーの向きを逆にする（向きの確認用）。
+// 出力: <一時フォルダ>/tb20e_unity_bridge/motion_test_<ラベル>.csv（物理更新ごと）と
+//       motion_test_<ラベル>.summary.txt。終了時に push_test_done を書き、バッチモードならエディタを終了する。
+// 注意: シーンは書き換えない（上の指定はこの Play の間だけ効く）。ROS の通信は使わない。
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using UnityEngine;
+
+public class Tb20eDigSwingTest : MonoBehaviour
+{
+    static readonly string BridgeDir = Path.Combine(Path.GetTempPath(), "tb20e_unity_bridge");
+
+    // ---- 掘削の段 ----
+    const float SettleSeconds = 2.0f;
+    // 刃先の水平距離 [m]（車体中心から）。最大掘削半径 4.035 m（仕様）より手前で、ブームを下げると
+    // 地面に届き、自分の車体（ブレード）に当たらない距離（押し付け試験の 2.2 m と同程度）。
+    const float DigReachMeters = 2.4f;
+    const float ReachMaxSeconds = 3.0f;
+    // 刃先を地表からこれだけ下へ入れる [m]。バケット（約 0.04 m³）が半分ほど埋まる深さ。
+    const float DigDepthMeters = 0.25f;
+    const float BoomDownMaxSeconds = 4.0f;
+    const float CurlSeconds = 3.0f;
+    const float BoomUpSeconds = 2.5f;
+    const float PreSwingRestSeconds = 1.0f;
+    // 放土でバケットを開く時間 [s]。全速で可動域の端まで届く長さ。
+    const float DumpSeconds = 2.5f;
+    // レバーの向き（Tb20eLeverController へ直接入れる値）。ブーム下げ・アーム伸ばしが負なのは
+    // Tb20ePushTest・Tb20eMotionTest で確かめた約束。バケットの巻き込みの向きは 2026-12-16 の試行で決めた。
+    const float BoomDownLever = -100f;
+    const float ArmExtendLever = -100f;
+    const float BucketCurlLever = 100f;
+
+    // ---- 旋回の段 ----
+    // 90° は掘削位置から横の放土位置へ回す典型的な角度。上部旋回体と作業機が車体の横を向き、
+    // 履帯幅方向（ロール）の安定がいちばん効く向きになる。
+    const float SwingTargetDeg = 90.0f;
+    const float SwingTimeoutSeconds = 12.0f;
+    const float HoldAfterReleaseSeconds = 6.0f;
+    // 揺れが収まったとみなすロールの幅 [deg]（終値からの差）。計測の分解能より十分大きく、目で見える揺れより小さい値。
+    const float RollSettleBandDeg = 0.1f;
+    // バケット内の土の粒とみなす距離 [m]（バケットの重心から）。バケットの開口幅（約 0.5 m）の半分強。
+    const float BucketPayloadRadius = 0.45f;
+    // 土の粒の数え直しの間隔 [物理更新の回数]。毎回 FindObjectsOfType すると重いので 0.05 s ごと（dt=0.005 s）。
+    const int PayloadCountInterval = 10;
+
+    public string label = "run";
+
+    Tb20eLeverController controller;
+    Rigidbody chassis;
+    Tb20eBalanceProbe probe;
+    Transform tip;
+    Terrain terrain;
+    // 左右の履帯の当たり判定（地形の高さを履帯の下で測るため）。履帯がないシーンでは空。
+    Collider[] leftTrack = new Collider[0], rightTrack = new Collider[0];
+    ArticulationBody swingBody, bucketBody;
+    float startTime, groundY, swingStartDeg, chassisYawStartDeg;
+    float swingLeverPercent = 100f;
+    int cyclesRemaining = 1;
+    float boomUpSeconds = BoomUpSeconds, bucketCurlLever = BucketCurlLever, curlSeconds = CurlSeconds;
+    bool dropSoil, noDeposit;
+    // "_nodeposit" で粒を消す距離 [m]。SoilParticleSettings が地形へ戻す条件（2 m 以上）より少し手前。
+    const float NoDepositDistance = 1.9f;
+    string phase = "settle";
+    float phaseStart;
+    StringBuilder csv;
+    int stepCount, payloadCount, totalRocks;
+    float payloadMassKg;
+    // 要約用
+    float rollAtSwingStart = float.NaN, swingStartTime = -1, releaseTime = -1, swingAtRelease;
+    float maxRollDevSwing, maxRollDevHold, maxPitchDevSwing, maxPitchDevHold, pitchAtSwingStart;
+    float maxSwingAccelDegps2, prevSwingVel, payloadAtSwingStartKg, payloadCountAtSwingStart;
+    float maxChassisYawRateDegps;
+    readonly System.Collections.Generic.List<(float t, float roll)> holdRoll = new System.Collections.Generic.List<(float, float)>();
+
+    void Start()
+    {
+        // 1. 対象の部品を探す（Tb20eMotionTest と同じ名前）
+        controller = FindObjectOfType<Tb20eLeverController>();
+        chassis = controller.GetComponent<Rigidbody>();
+        probe = new Tb20eBalanceProbe(controller);
+        tip = FindDeep(controller.transform, "Tip");
+        swingBody = controller.swing.targetArticulationBody;
+        bucketBody = controller.bucket.targetArticulationBody;
+        terrain = Terrain.activeTerrain;
+        var crawler = controller.GetComponent<Tb20eCrawlerTracks>();
+        if (crawler != null) { leftTrack = crawler.leftTrack; rightTrack = crawler.rightTrack; }
+        groundY = terrain ? terrain.SampleHeight(chassis.position) + terrain.transform.position.y : chassis.position.y;
+        swingStartDeg = swingBody.jointPosition[0] * Mathf.Rad2Deg;
+        chassisYawStartDeg = chassis.rotation.eulerAngles.y;
+
+        // 2. ラベルの比較用指定をこの Play の間だけ当てる
+        dropSoil = label.Contains("_dropsoil");
+        noDeposit = label.Contains("_nodeposit");
+        if (label.Contains("_depositall"))
+            foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.excludeDepositUnderBodies = false;
+        float v;
+        if (TryLabelNumber("_resp", out v)) controller.swing.responseTimeSeconds = v;
+        if (TryLabelNumber("_swk", out v)) controller.swing.neutralHoldStiffness = v;
+        if (TryLabelNumber("_swc", out v)) controller.swing.velocityResistance = v;
+        if (TryLabelNumber("_lever", out v)) swingLeverPercent = v;
+        if (TryLabelNumber("_swf", out v)) { var d = swingBody.xDrive; d.forceLimit = v; swingBody.xDrive = d; }
+        if (TryLabelNumber("_boomup", out v)) boomUpSeconds = v;
+        if (TryLabelNumber("_curl", out v)) curlSeconds = v;
+        if (TryLabelNumber("_cycles", out v)) cyclesRemaining = Mathf.Max(1, Mathf.RoundToInt(v));
+        if (label.Contains("_bucketrev")) bucketCurlLever = -BucketCurlLever;
+
+        startTime = Time.time;
+        csv = new StringBuilder("t,phase,boom_lever,arm_lever,bucket_lever,swing_lever,roll_deg,pitch_front_down_deg,tilt_deg," +
+                                "swing_deg,swing_vel_degps,chassis_yaw_deg,chassis_yaw_rate_degps,tip_below_ground_m,reach_m," +
+                                "boom_deg,arm_deg,bucket_deg,payload_rocks,payload_mass_kg,total_rocks,com_fwd_m,com_lat_m," +
+                                "terrain_left_front_m,terrain_left_rear_m,terrain_right_front_m,terrain_right_rear_m\n");
+        Debug.Log($"Tb20eDigSwingTest[{label}]: start\n{DriveReport()}");
+    }
+
+    void FixedUpdate()
+    {
+        if (csv == null) return;
+        float t = Time.time - startTime;
+        stepCount++;
+        if (noDeposit) RemoveRocksAwayFromBucket();
+        if (stepCount % PayloadCountInterval == 1) CountPayload();
+
+        // 1. 段を進め、レバーを決める
+        float boomLever = 0, armLever = 0, bucketLever = 0, swingLever = 0;
+        if (!StepPhase(t, ref boomLever, ref armLever, ref bucketLever, ref swingLever)) { Finish(); return; }
+        SetLever(controller.boom, boomLever);
+        SetLever(controller.arm, armLever);
+        SetLever(controller.bucket, bucketLever);
+        SetLever(controller.swing, swingLever);
+
+        // 2. 姿勢を測る
+        float roll = RollDeg();
+        float pitch = probe.PitchFrontDownDeg();
+        float swingDeg = SwingFromStartDeg();
+        float swingVel = swingBody.jointVelocity[0] * Mathf.Rad2Deg;
+        float yawRate = -chassis.angularVelocity.y * Mathf.Rad2Deg;
+        if (phase == "swing" || phase == "hold")
+        {
+            float accel = Mathf.Abs(swingVel - prevSwingVel) / Time.fixedDeltaTime;
+            maxSwingAccelDegps2 = Mathf.Max(maxSwingAccelDegps2, accel);
+            maxChassisYawRateDegps = Mathf.Max(maxChassisYawRateDegps, Mathf.Abs(yawRate));
+            float rollDev = Mathf.Abs(roll - rollAtSwingStart), pitchDev = Mathf.Abs(pitch - pitchAtSwingStart);
+            if (phase == "swing") { maxRollDevSwing = Mathf.Max(maxRollDevSwing, rollDev); maxPitchDevSwing = Mathf.Max(maxPitchDevSwing, pitchDev); }
+            else { maxRollDevHold = Mathf.Max(maxRollDevHold, rollDev); maxPitchDevHold = Mathf.Max(maxPitchDevHold, pitchDev); holdRoll.Add((t, roll)); }
+        }
+        prevSwingVel = swingVel;
+
+        // 3. 1 行書く
+        Vector3 com = chassis.transform.InverseTransformPoint(probe.MachineCenterOfMass());
+        csv.Append(string.Join(",", F(t), phase, F(boomLever), F(armLever), F(bucketLever), F(swingLever), F(roll), F(pitch),
+            F(probe.TiltFromStartDeg()), F(swingDeg), F(swingVel), F(Mathf.DeltaAngle(chassisYawStartDeg, chassis.rotation.eulerAngles.y)),
+            F(yawRate), F(groundY - tip.position.y), F(HorizontalReach()), F(JointDeg(controller.boom)), F(JointDeg(controller.arm)),
+            F(JointDeg(controller.bucket)), payloadCount.ToString(CultureInfo.InvariantCulture), F(payloadMassKg),
+            totalRocks.ToString(CultureInfo.InvariantCulture), F(probe.ComForwardOfSwingAxis()), F(com.x),
+            F(TerrainUnderTrack(leftTrack, 1)), F(TerrainUnderTrack(leftTrack, -1)),
+            F(TerrainUnderTrack(rightTrack, 1)), F(TerrainUnderTrack(rightTrack, -1))));
+        csv.AppendLine();
+    }
+
+    /// <summary>
+    /// 時刻と姿勢から段を進め、各軸のレバー量 [%] を返す。全段が終わったら false。
+    /// 掘削の各段は「目標に届くか、最大時間が過ぎたら次へ」で進める（地形や土の粒で動きが毎回少し違うため）。
+    /// </summary>
+    bool StepPhase(float t, ref float boomLever, ref float armLever, ref float bucketLever, ref float swingLever)
+    {
+        float inPhase = t - phaseStart;
+        switch (phase)
+        {
+            case "settle":
+                if (t >= SettleSeconds) Next("reach", t);
+                return true;
+            case "reach":
+                armLever = ArmExtendLever;
+                if (HorizontalReach() >= DigReachMeters || inPhase >= ReachMaxSeconds) Next("boom_down", t);
+                return true;
+            case "boom_down":
+                boomLever = BoomDownLever;
+                if (groundY - tip.position.y >= DigDepthMeters || inPhase >= BoomDownMaxSeconds) Next("curl", t);
+                return true;
+            case "curl":
+                // アームを引いて刃先を手前へ引きずり、同時にバケットを巻き込んで土を抱える
+                armLever = -ArmExtendLever;
+                bucketLever = bucketCurlLever;
+                if (inPhase >= (cyclesRemaining > 1 ? CurlSeconds : curlSeconds)) Next("boom_up", t);
+                return true;
+            case "boom_up":
+                boomLever = -BoomDownLever;
+                if (inPhase >= (cyclesRemaining > 1 ? BoomUpSeconds : boomUpSeconds)) Next("rest", t);
+                return true;
+            case "rest":
+                if (inPhase >= PreSwingRestSeconds)
+                {
+                    if (dropSoil && cyclesRemaining == 1) DropAllRocks();
+                    // 測る旋回ごとに最大値を数え直す（途中の周回の値を最後の旋回に混ぜない）
+                    maxRollDevSwing = maxRollDevHold = maxPitchDevSwing = maxPitchDevHold = 0;
+                    maxSwingAccelDegps2 = maxChassisYawRateDegps = 0;
+                    holdRoll.Clear();
+                    CountPayload();
+                    swingStartTime = t;
+                    rollAtSwingStart = RollDeg();
+                    pitchAtSwingStart = probe.PitchFrontDownDeg();
+                    payloadAtSwingStartKg = payloadMassKg;
+                    payloadCountAtSwingStart = payloadCount;
+                    swingStartDeg = swingBody.jointPosition[0] * Mathf.Rad2Deg;
+                    Next("swing", t);
+                }
+                return true;
+            case "swing":
+                swingLever = swingLeverPercent;
+                if (SwingFromStartDeg() >= SwingTargetDeg || inPhase >= SwingTimeoutSeconds)
+                {
+                    releaseTime = t; swingAtRelease = SwingFromStartDeg();
+                    swingLever = 0;
+                    Next("hold", t);
+                }
+                return true;
+            case "hold":
+                if (cyclesRemaining > 1)
+                {
+                    // 途中の周回: 1 s 止めてから放土へ
+                    if (inPhase >= 1.0f) Next("dump", t);
+                    return true;
+                }
+                return inPhase < HoldAfterReleaseSeconds;
+            case "dump":
+                // バケットを開いて土を落とす（巻き込みと逆向き、可動域の端まで届く長さ）
+                bucketLever = -bucketCurlLever;
+                if (inPhase >= DumpSeconds) Next("swing_back", t);
+                return true;
+            case "swing_back":
+                swingLever = -swingLeverPercent;
+                if (SwingFromStartDeg() <= 1.0f || inPhase >= SwingTimeoutSeconds)
+                {
+                    swingLever = 0;
+                    cyclesRemaining--;
+                    Next("reach", t);
+                }
+                return true;
+        }
+        return false;
+    }
+
+    void Next(string nextPhase, float t)
+    {
+        Debug.Log($"Tb20eDigSwingTest[{label}]: t={t:0.000} {phase} -> {nextPhase} payload={payloadCount} ({payloadMassKg:0.0} kg)");
+        phase = nextPhase;
+        phaseStart = t;
+    }
+
+    /// <summary>
+    /// 車体（下部走行体の Rigidbody）のロール角 [deg]。車体の +x（右）がワールドで上を向く向き＝右側が上がる向きを正とする。
+    /// 開始時からの変化ではなく水平面に対する角度。
+    /// </summary>
+    float RollDeg()
+    {
+        Vector3 right = chassis.transform.right;
+        return Mathf.Asin(Mathf.Clamp(right.y, -1f, 1f)) * Mathf.Rad2Deg;
+    }
+
+    /// <summary>
+    /// 履帯の前端（end=+1）か後端（end=-1）の真下の地形の高さ [m]（開始時の地面 groundY からの差）。
+    /// 掘削で地形（TerrainCollider）が書き換わり、履帯の下が盛り上がったり削れたりしたかを見る。
+    /// 履帯がない時は NaN。
+    /// </summary>
+    float TerrainUnderTrack(Collider[] track, int end)
+    {
+        if (terrain == null || track.Length == 0 || track[0] == null) return float.NaN;
+        var b = track[0].bounds;
+        foreach (var c in track) if (c != null) b.Encapsulate(c.bounds);
+        // 履帯の前後端の少し内側（端から 0.1 m）で測る。端ちょうどだと隣のセルの高さを拾いやすいため。
+        Vector3 fwd = chassis.transform.forward; fwd.y = 0; fwd.Normalize();
+        float half = Mathf.Abs(Vector3.Dot(b.extents, new Vector3(Mathf.Abs(fwd.x), 0, Mathf.Abs(fwd.z)))) - 0.1f;
+        Vector3 p = b.center + fwd * (end * half);
+        return terrain.SampleHeight(p) + terrain.transform.position.y - groundY;
+    }
+
+    /// <summary>旋回を始めた時からの旋回角の変化の大きさ [deg]。</summary>
+    float SwingFromStartDeg() => Mathf.Abs(swingBody.jointPosition[0] * Mathf.Rad2Deg - swingStartDeg);
+
+    static float JointDeg(Tb20eLeverController.LeverAxis axis) => axis.targetArticulationBody.jointPosition[0] * Mathf.Rad2Deg;
+
+    float HorizontalReach()
+    {
+        var d = tip.position - chassis.position; d.y = 0; return d.magnitude;
+    }
+
+    /// <summary>
+    /// バケットの重心から BucketPayloadRadius 以内にある土の粒の数と合計質量 [kg] を数え直す。
+    /// 粒は SoilParticleSettings が RockObjectDetector を付けて作るので、それで見分ける。
+    /// </summary>
+    void CountPayload()
+    {
+        var rocks = FindObjectsOfType<RockObjectDetector>();
+        totalRocks = rocks.Length;
+        payloadCount = 0; payloadMassKg = 0;
+        Vector3 center = bucketBody.worldCenterOfMass;
+        foreach (var rock in rocks)
+        {
+            if ((rock.transform.position - center).sqrMagnitude > BucketPayloadRadius * BucketPayloadRadius) continue;
+            payloadCount++;
+            var rb = rock.GetComponent<Rigidbody>();
+            if (rb != null) payloadMassKg += rb.mass;
+        }
+    }
+
+    /// <summary>"_nodeposit" 用。バケットから NoDepositDistance より離れた粒を、地形へ戻る前に消す。</summary>
+    void RemoveRocksAwayFromBucket()
+    {
+        Vector3 center = bucketBody.worldCenterOfMass;
+        foreach (var rock in FindObjectsOfType<RockObjectDetector>())
+            if ((rock.transform.position - center).sqrMagnitude > NoDepositDistance * NoDepositDistance) Destroy(rock.gameObject);
+    }
+
+    /// <summary>"_dropsoil" 用。土の粒をすべて消す（バケットの荷だけをなくし、姿勢・地形は変えない）。</summary>
+    void DropAllRocks()
+    {
+        int n = 0;
+        foreach (var rock in FindObjectsOfType<RockObjectDetector>()) { Destroy(rock.gameObject); n++; }
+        Debug.Log($"Tb20eDigSwingTest[{label}]: dropped {n} rocks");
+    }
+
+    /// <summary>ラベル中の "<prefix><数値>" を読む。例: label="x_resp0.5" で prefix="_resp" なら 0.5。</summary>
+    bool TryLabelNumber(string prefix, out float value)
+    {
+        // prefix の直後の数値（小数・指数を含まない単純な形）にマッチ。例: "_swk200000" → "200000"
+        var m = Regex.Match(label, Regex.Escape(prefix) + @"([0-9]+(?:\.[0-9]+)?)");
+        value = 0;
+        return m.Success && float.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+    }
+
+    /// <summary>旋回軸の駆動・上部旋回体の質量と慣性・土の粒の質量を、要約に書くための文字列にする。</summary>
+    string DriveReport()
+    {
+        var d = swingBody.xDrive;
+        var s = controller.swing;
+        var text = new StringBuilder();
+        text.AppendLine($"swing_axis full_speed_degps={F(s.fullLeverTargetSpeedDegPerSecond)} response_s={F(s.responseTimeSeconds)} " +
+                        $"velocityResistance={F(s.velocityResistance)} neutralHoldStiffness={F(s.neutralHoldStiffness)} " +
+                        $"xDrive_forceLimit={F(d.forceLimit)} xDrive_damping={F(d.damping)} xDrive_stiffness={F(d.stiffness)} lever={F(swingLeverPercent)} curl_s={F(curlSeconds)} boomup_s={F(boomUpSeconds)} bucket_curl_lever={F(bucketCurlLever)}");
+        text.AppendLine($"swing_body {swingBody.name} mass={F(swingBody.mass)} inertia={swingBody.inertiaTensor.ToString("F2")} " +
+                        $"solverIterations={swingBody.solverIterations} solverVelocityIterations={swingBody.solverVelocityIterations}");
+        text.AppendLine($"chassis mass={F(chassis.mass)} inertia={chassis.inertiaTensor.ToString("F2")} com_local={chassis.centerOfMass.ToString("F3")} " +
+                        $"machine_mass={F(probe.MachineMass())} fixedDeltaTime={F(Time.fixedDeltaTime)}");
+        var soil = FindObjectOfType<SoilParticleSettings>();
+        if (soil != null && soil.rockPrefab != null)
+        {
+            var rb = soil.rockPrefab.GetComponent<Rigidbody>();
+            text.AppendLine($"soil enable={soil.enable} rock_mass_kg={(rb != null ? F(rb.mass) : "none")} radius={F(soil.particleVisualRadius)}");
+            // 粒 1 個を地形へ戻した時（ModifyTerrain）の高さの変化。Dig.compute は 3×3 セルへ
+            // 体積/9/2.5 を「正規化した高さ（0〜1、1=terrainData.size.y）」として足すので、メートルに直すと
+            // 体積/22.5 × size.y になる（セルの面積で割っていない）。
+            var td = soil.GetComponent<Terrain>().terrainData;
+            float volume = 4f / 3f * Mathf.PI * Mathf.Pow(soil.particleVisualRadius, 3);
+            float cell = td.size.x / (td.heightmapResolution - 1);
+            text.AppendLine($"terrain size={td.size.ToString("F2")} heightmap_res={td.heightmapResolution} cell_m={F(cell)} " +
+                            $"rock_volume_m3={F(volume)} height_per_rock_deposit_m={F(volume / 22.5f * td.size.y)} " +
+                            $"height_if_volume_conserved_m={F(volume / 9f / (cell * cell))}");
+        }
+        return text.ToString();
+    }
+
+    /// <summary>旋回停止後に、ロールが終値から RollSettleBandDeg 以内へ収まるまでの時間 [s]。収まらなければ NaN。</summary>
+    float RollSettleTime(out float finalRoll)
+    {
+        finalRoll = holdRoll.Count > 0 ? holdRoll[holdRoll.Count - 1].roll : float.NaN;
+        float lastOutside = releaseTime;
+        foreach (var (t, roll) in holdRoll)
+            if (Mathf.Abs(roll - finalRoll) > RollSettleBandDeg) lastOutside = t;
+        // 記録の最後 0.5 s まで外れていたら、収まったとはいえない
+        if (holdRoll.Count == 0 || lastOutside > holdRoll[holdRoll.Count - 1].t - 0.5f) return float.NaN;
+        return lastOutside - releaseTime;
+    }
+
+    static void SetLever(Tb20eLeverController.LeverAxis axis, float lever)
+    {
+        axis.latestLeverInput = lever;
+        axis.lastMessageTime = Time.timeAsDouble;
+        axis.hasReceivedMessage = true;
+    }
+
+    void Finish()
+    {
+        if (csv == null) return;
+        Directory.CreateDirectory(BridgeDir);
+        File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.csv"), csv.ToString());
+        float settle = RollSettleTime(out float finalRoll);
+        var summary = new StringBuilder($"label={label}\n");
+        summary.Append(DriveReport());
+        summary.AppendLine($"payload_at_swing_start rocks={F(payloadCountAtSwingStart)} mass_kg={F(payloadAtSwingStartKg)} total_rocks={totalRocks}");
+        summary.AppendLine($"swing_start_t={F(swingStartTime)} release_t={F(releaseTime)} swing_at_release_deg={F(swingAtRelease)} " +
+                           $"swing_final_deg={F(SwingFromStartDeg())} max_swing_accel_degps2={F(maxSwingAccelDegps2)} max_chassis_yaw_rate_degps={F(maxChassisYawRateDegps)}");
+        summary.AppendLine($"roll_at_swing_start_deg={F(rollAtSwingStart)} roll_max_dev_swing_deg={F(maxRollDevSwing)} " +
+                           $"roll_max_dev_hold_deg={F(maxRollDevHold)} roll_final_deg={F(finalRoll)} roll_settle_s={F(settle)} " +
+                           $"pitch_max_dev_swing_deg={F(maxPitchDevSwing)} pitch_max_dev_hold_deg={F(maxPitchDevHold)}");
+        File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.summary.txt"), summary.ToString());
+        File.WriteAllText(Path.Combine(BridgeDir, "push_test_done"), label);
+        Debug.Log("Tb20eDigSwingTest:\n" + summary);
+        csv = null;
+        enabled = false;
+        // 掘削で書き換えた地形を Play 開始時の高さへ戻す。SoilParticleSettings は Play 終了時（OnApplicationQuit）に
+        // 戻すが、バッチモードで Play 中に Exit するとそれが呼ばれず、掘った地形が TerrainData のアセットに
+        // 保存されて次の試験の初期条件が変わってしまう（2026-12-16 に New Terrain.asset の変更で確認）。
+        foreach (var soil in FindObjectsOfType<SoilParticleSettings>())
+            soil.SendMessage("OnApplicationQuit", SendMessageOptions.DontRequireReceiver);
+#if UNITY_EDITOR
+        // Tb20eMotionTest と同じ理由（Play 終了後の待ちが動かないことがある）で、バッチモードではここで終了する。
+        if (Application.isBatchMode) UnityEditor.EditorApplication.Exit(0);
+#endif
+    }
+
+    static Transform FindDeep(Transform root, string name)
+    {
+        foreach (var t in root.GetComponentsInChildren<Transform>(true))
+            if (t.name == name) return t;
+        return null;
+    }
+
+    static string F(float v) => v.ToString("0.#####", CultureInfo.InvariantCulture);
+}
