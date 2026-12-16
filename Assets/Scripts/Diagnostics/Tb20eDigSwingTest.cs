@@ -33,6 +33,11 @@
 //                   機体の周りの地面が盛り上がる影響だけを外して比べられる。
 //   "_depositall"   SoilParticleSettings.excludeDepositUnderBodies を false にする（機体の下にもこぼれた土を盛る、
 //                   対策前の動作）。対策の有無を同じコードで比べるため。
+//   "_collidecrawler" SoilParticleSettings.ignoreCrawlerParticleCollisions を false にする（粒と履帯を衝突させる、
+//                   対策前の動作）。
+//   "_coff<m>"      Physics.defaultContactOffset と履帯 Collider.contactOffset をこの値にする [m]。
+//   "_depen<m/s>"   Physics.defaultMaxDepenetrationVelocity と車体・関節の maxDepenetrationVelocity をこの値にする [m/s]。
+//   "_iter<回>"     Physics と車体・関節の solverIterations / solverVelocityIterations をこの値にする。
 //   "_bucketrev"    巻き込みのバケットレバーの向きを逆にする（向きの確認用）。
 //   "_var<n>"       最初の待ち時間を n × 0.1 s 延ばす。物理は同じ入力なら毎回同じ結果になる
 //                   （2026-12-16 に同じラベル 2 回で全く同じ値を確認）ので、同じ条件の独立な試行の代わりに
@@ -149,6 +154,8 @@ public class Tb20eDigSwingTest : MonoBehaviour
         noDeposit = label.Contains("_nodeposit");
         if (label.Contains("_depositall"))
             foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.excludeDepositUnderBodies = false;
+        if (label.Contains("_collidecrawler"))
+            foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.ignoreCrawlerParticleCollisions = false;
         float v;
         if (TryLabelNumber("_resp", out v)) controller.swing.responseTimeSeconds = v;
         if (TryLabelNumber("_swk", out v)) controller.swing.neutralHoldStiffness = v;
@@ -160,6 +167,30 @@ public class Tb20eDigSwingTest : MonoBehaviour
         if (TryLabelNumber("_cycles", out v)) cyclesRemaining = Mathf.Max(1, Mathf.RoundToInt(v));
         if (label.Contains("_bucketrev")) bucketCurlLever = -BucketCurlLever;
         if (TryLabelNumber("_var", out v)) settleSeconds = SettleSeconds + v * VariationStepSeconds;
+        if (TryLabelNumber("_coff", out v))
+        {
+            Physics.defaultContactOffset = v;
+            foreach (var col in controller.GetComponentsInChildren<Collider>(true)) col.contactOffset = v;
+        }
+        if (TryLabelNumber("_depen", out v))
+        {
+            Physics.defaultMaxDepenetrationVelocity = v;
+            chassis.maxDepenetrationVelocity = v;
+            foreach (var body in controller.GetComponentsInChildren<ArticulationBody>(true)) body.maxDepenetrationVelocity = v;
+        }
+        if (TryLabelNumber("_iter", out v))
+        {
+            int it = Mathf.Max(1, Mathf.RoundToInt(v));
+            Physics.defaultSolverIterations = it;
+            Physics.defaultSolverVelocityIterations = it;
+            chassis.solverIterations = it;
+            chassis.solverVelocityIterations = it;
+            foreach (var body in controller.GetComponentsInChildren<ArticulationBody>(true))
+            {
+                body.solverIterations = it;
+                body.solverVelocityIterations = it;
+            }
+        }
 
         // 3. 機体の Rigidbody と各 ArticulationBody に接触の記録係を付ける
         contacts = new StringBuilder("t,self_body,self_collider,other,other_kind,event,impulse_Ns,min_separation_m,normal_y\n");
@@ -443,7 +474,7 @@ public class Tb20eDigSwingTest : MonoBehaviour
         if (soil != null && soil.rockPrefab != null)
         {
             var rb = soil.rockPrefab.GetComponent<Rigidbody>();
-            text.AppendLine($"soil enable={soil.enable} rock_mass_kg={(rb != null ? F(rb.mass) : "none")} radius={F(soil.particleVisualRadius)}");
+            text.AppendLine($"soil enable={soil.enable} rock_mass_kg={(rb != null ? F(rb.mass) : "none")} radius={F(soil.particleVisualRadius)} ignore_crawler={soil.ignoreCrawlerParticleCollisions}");
             // 粒 1 個を地形へ戻した時（ModifyTerrain）の高さの変化。Dig.compute は 3×3 セルへ
             // 体積/9/2.5 を「正規化した高さ（0〜1、1=terrainData.size.y）」として足すので、メートルに直すと
             // 体積/22.5 × size.y になる（セルの面積で割っていない）。
