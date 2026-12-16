@@ -149,6 +149,8 @@ TB20eのbody・boom・armに設定した`ConfigurableIMUPublisher`は、角度fe
 
 Play中は、`Tb20eKeyboardLever`（`Tb20eLeverController`を持つ機体へ自動で付与）で上部作業機をキーボードから動かせます。ROSを経由せず、キー入力は上のレバー入力と同じ経路（レバー量 -100〜100）へ渡すので、中立保持・逆流防止・応答遅れの模擬もROS操作と同じに効きます。押している間はレバー100%、離せば0（中立保持）です。走行（履帯）とブレードは対象外です。
 
+キーボード操作は`Tb20eLeverController`が有効なSimpleSceneで使えます。HttpSceneは`JointPosController`の位置指令（`/TB20e/*/cmd`）で動かすシーンのため、レバー部品を無効のままにしており、キーボード操作はできません。
+
 | キー | 動き | キー | 動き |
 | ---- | ---- | ---- | ---- |
 | W | アーム出し（ダンプ側） | I | ブーム下げ |

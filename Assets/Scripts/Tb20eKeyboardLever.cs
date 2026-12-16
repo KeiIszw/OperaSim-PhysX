@@ -16,7 +16,9 @@
 //       タイムアウトした後からキーが効く。
 // 停止: アプリのフォーカスを失った時、この部品を無効にした時は、全軸 0（中立保持）にする。
 // 配置: Play 開始時に、Tb20eLeverController を持つ機体へ自動で付ける（シーンの書き換え不要、
-//       SimpleScene・HttpScene 共通）。キーは Inspector で変更できる。
+//       有効な Tb20eLeverController があるのは SimpleScene だけ）。キーは Inspector で変更できる。
+//       HttpScene は JointPosController の位置指令で動かすシーンなので、レバー部品は無効のまま
+//       にする（有効にすると JointPosController が対象関節から外れ、位置指令が効かなくなる）。
 // 注意: 旧 articulationCtrl（I/K/J/L で関節を直接動かす）は両シーンで無効のまま。有効にすると二重に動く。
 using System.Collections.Generic;
 using UnityEngine;
