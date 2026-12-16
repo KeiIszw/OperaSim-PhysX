@@ -1,6 +1,7 @@
 // TB20e シーンのカメラ操作。1キーで運転席からの一人称視点、2キーで元の自由視点に切り替える。
 //
-// 操作（両視点共通）: W/S 前後、A/D 左右、E/Q 上下、Shift で速く移動、
+// 操作（両視点共通）: Shift を押している間だけ、W/S 前後、A/D 左右、E/Q 上下で移動する
+//                     （Shift なしの WASD は建機のキーボード操作 Tb20eKeyboardLever が使うので、視点は動かない）。
 //                     マウス右ボタンを押したまま動かすと視点の向きを変える（押している間だけカーソルを隠す）。
 // 運転席視点では位置・向きを旋回体（Tb20eLeverController.swing の ArticulationBody）基準で持つので、
 // 旋回・走行に合わせてカメラも付いて行く。WASDQE は運転席内での目の位置の微調整になり、1キーを
@@ -25,7 +26,6 @@ public class Tb20eCameraController : MonoBehaviour
 
     [Header("自由視点")]
     public float freeMoveSpeed = 10.0f;
-    public float boostMultiplier = 4.0f;
     public float scrollSpeed = 55.0f;
 
     [Header("共通")]
@@ -96,7 +96,6 @@ public class Tb20eCameraController : MonoBehaviour
         pitch = Mathf.Clamp(pitch - look.y, -89.0f, 89.0f);
 
         Vector3 move = ReadMoveInput();
-        if (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) move *= boostMultiplier;
 
         if (driverView)
         {
@@ -156,15 +155,20 @@ public class Tb20eCameraController : MonoBehaviour
         yaw = euler.y;
     }
 
+    /// <summary>
+    /// 視点の移動方向（x=右、y=上、z=前、各 -1〜1）。Shift を押している間だけ WASDQE を読み、
+    /// 押していなければ零ベクトル（W/A/S/D は建機操作に使うため）。
+    /// </summary>
     static Vector3 ReadMoveInput()
     {
         Vector3 move = Vector3.zero;
-        if (Input.GetKey(KeyCode.W)) move.z += 1.0f;
-        if (Input.GetKey(KeyCode.S)) move.z -= 1.0f;
-        if (Input.GetKey(KeyCode.D)) move.x += 1.0f;
-        if (Input.GetKey(KeyCode.A)) move.x -= 1.0f;
-        if (Input.GetKey(KeyCode.E)) move.y += 1.0f;
-        if (Input.GetKey(KeyCode.Q)) move.y -= 1.0f;
+        if (!Tb20eKeyInput.IsShiftHeld()) return move;
+        if (Tb20eKeyInput.GetKey(KeyCode.W)) move.z += 1.0f;
+        if (Tb20eKeyInput.GetKey(KeyCode.S)) move.z -= 1.0f;
+        if (Tb20eKeyInput.GetKey(KeyCode.D)) move.x += 1.0f;
+        if (Tb20eKeyInput.GetKey(KeyCode.A)) move.x -= 1.0f;
+        if (Tb20eKeyInput.GetKey(KeyCode.E)) move.y += 1.0f;
+        if (Tb20eKeyInput.GetKey(KeyCode.Q)) move.y -= 1.0f;
         return move;
     }
 
