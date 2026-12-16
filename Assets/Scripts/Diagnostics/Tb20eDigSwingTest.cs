@@ -34,11 +34,20 @@
 //   "_depositall"   SoilParticleSettings.excludeDepositUnderBodies を false にする（機体の下にもこぼれた土を盛る、
 //                   対策前の動作）。対策の有無を同じコードで比べるため。
 //   "_bucketrev"    巻き込みのバケットレバーの向きを逆にする（向きの確認用）。
+//   "_var<n>"       最初の待ち時間を n × 0.1 s 延ばす。物理は同じ入力なら毎回同じ結果になる
+//                   （2026-12-16 に同じラベル 2 回で全く同じ値を確認）ので、同じ条件の独立な試行の代わりに
+//                   操作の始まりをずらし、土の地形同期（1 s 周期）や粒の生成との位相を変えて、粒の落ち方の
+//                   違いによるばらつきを見る。掘削位置をずらす案は、伸ばし・下げの段が目標に届く前に最大時間で
+//                   進む（同日の CSV で確認）ため効かなかった。
 // 出力: <一時フォルダ>/tb20e_unity_bridge/motion_test_<ラベル>.csv（物理更新ごと）と
-//       motion_test_<ラベル>.summary.txt。終了時に push_test_done を書き、バッチモードならエディタを終了する。
+//       motion_test_<ラベル>.summary.txt、motion_test_<ラベル>.contacts.csv（機体の接触の記録。Tb20eContactLogger）。
+//       CSV の swing_drive_force_Nm は旋回軸の駆動トルク、swing_holding・swing_block は中立保持・逆流防止が
+//       効いているか（1/0）、soil_sync は SoilParticleSettings が地形の高さを当たり判定へ写した物理更新（1）、
+//       soil_rocks は SoilParticleSettings が管理している土の粒の数（減った時に地形へ戻したか消した）。終了時に push_test_done を書き、バッチモードならエディタを終了する。
 // 注意: シーンは書き換えない（上の指定はこの Play の間だけ効く）。ROS の通信は使わない。
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using UnityEngine;
@@ -52,6 +61,9 @@ public class Tb20eDigSwingTest : MonoBehaviour
     // 刃先の水平距離 [m]（車体中心から）。最大掘削半径 4.035 m（仕様）より手前で、ブームを下げると
     // 地面に届き、自分の車体（ブレード）に当たらない距離（押し付け試験の 2.2 m と同程度）。
     const float DigReachMeters = 2.4f;
+    // "_var<n>" で最初の待ち時間を延ばす刻み [s]。物理更新（0.005 s）の整数倍で、地形同期の周期 1 s より短い。
+    const float VariationStepSeconds = 0.1f;
+    float settleSeconds = SettleSeconds;
     const float ReachMaxSeconds = 3.0f;
     // 刃先を地表からこれだけ下へ入れる [m]。バケット（約 0.04 m³）が半分ほど埋まる深さ。
     const float DigDepthMeters = 0.25f;
@@ -100,6 +112,13 @@ public class Tb20eDigSwingTest : MonoBehaviour
     string phase = "settle";
     float phaseStart;
     StringBuilder csv;
+    // 機体の接触の記録（Tb20eContactLogger が書く）。一瞬の衝撃の時刻に何が当たっていたかを見るため。
+    StringBuilder contacts;
+    // SoilParticleSettings の非公開の状態（地形の写し替えの経過時間と、粒の一覧）。衝撃が地形の
+    // 書き換えと同じ物理更新で起きるかを見るため、リフレクションで読む（本体のコードは変えない）。
+    SoilParticleSettings soilSettings;
+    FieldInfo soilTimeElapsed, soilRocks;
+    float prevSoilElapsed;
     int stepCount, payloadCount, totalRocks;
     float payloadMassKg;
     // 要約用
@@ -140,12 +159,22 @@ public class Tb20eDigSwingTest : MonoBehaviour
         if (TryLabelNumber("_curl", out v)) curlSeconds = v;
         if (TryLabelNumber("_cycles", out v)) cyclesRemaining = Mathf.Max(1, Mathf.RoundToInt(v));
         if (label.Contains("_bucketrev")) bucketCurlLever = -BucketCurlLever;
+        if (TryLabelNumber("_var", out v)) settleSeconds = SettleSeconds + v * VariationStepSeconds;
+
+        // 3. 機体の Rigidbody と各 ArticulationBody に接触の記録係を付ける
+        contacts = new StringBuilder("t,self_body,self_collider,other,other_kind,event,impulse_Ns,min_separation_m,normal_y\n");
+        foreach (var body in controller.GetComponentsInChildren<ArticulationBody>(true)) AttachContactLogger(body.gameObject);
+        AttachContactLogger(chassis.gameObject);
+        soilSettings = FindObjectOfType<SoilParticleSettings>();
+        soilTimeElapsed = typeof(SoilParticleSettings).GetField("timeElapsed", BindingFlags.NonPublic | BindingFlags.Instance);
+        soilRocks = typeof(SoilParticleSettings).GetField("rocks", BindingFlags.NonPublic | BindingFlags.Instance);
 
         startTime = Time.time;
         csv = new StringBuilder("t,phase,boom_lever,arm_lever,bucket_lever,swing_lever,roll_deg,pitch_front_down_deg,tilt_deg," +
                                 "swing_deg,swing_vel_degps,chassis_yaw_deg,chassis_yaw_rate_degps,tip_below_ground_m,reach_m," +
                                 "boom_deg,arm_deg,bucket_deg,payload_rocks,payload_mass_kg,total_rocks,com_fwd_m,com_lat_m," +
-                                "terrain_left_front_m,terrain_left_rear_m,terrain_right_front_m,terrain_right_rear_m\n");
+                                "terrain_left_front_m,terrain_left_rear_m,terrain_right_front_m,terrain_right_rear_m," +
+                                "swing_drive_force_Nm,swing_holding,swing_block,soil_sync,soil_rocks\n");
         Debug.Log($"Tb20eDigSwingTest[{label}]: start\n{DriveReport()}");
     }
 
@@ -190,7 +219,9 @@ public class Tb20eDigSwingTest : MonoBehaviour
             F(JointDeg(controller.bucket)), payloadCount.ToString(CultureInfo.InvariantCulture), F(payloadMassKg),
             totalRocks.ToString(CultureInfo.InvariantCulture), F(probe.ComForwardOfSwingAxis()), F(com.x),
             F(TerrainUnderTrack(leftTrack, 1)), F(TerrainUnderTrack(leftTrack, -1)),
-            F(TerrainUnderTrack(rightTrack, 1)), F(TerrainUnderTrack(rightTrack, -1))));
+            F(TerrainUnderTrack(rightTrack, 1)), F(TerrainUnderTrack(rightTrack, -1)),
+            F(swingBody.driveForce[0]), controller.swing.isHolding ? "1" : "0", controller.swing.blockEngaged ? "1" : "0",
+            SoilSynced() ? "1" : "0", SoilRockCount().ToString(CultureInfo.InvariantCulture)));
         csv.AppendLine();
     }
 
@@ -204,7 +235,7 @@ public class Tb20eDigSwingTest : MonoBehaviour
         switch (phase)
         {
             case "settle":
-                if (t >= SettleSeconds) Next("reach", t);
+                if (t >= settleSeconds) Next("reach", t);
                 return true;
             case "reach":
                 armLever = ArmExtendLever;
@@ -309,6 +340,36 @@ public class Tb20eDigSwingTest : MonoBehaviour
         float half = Mathf.Abs(Vector3.Dot(b.extents, new Vector3(Mathf.Abs(fwd.x), 0, Mathf.Abs(fwd.z)))) - 0.1f;
         Vector3 p = b.center + fwd * (end * half);
         return terrain.SampleHeight(p) + terrain.transform.position.y - groundY;
+    }
+
+    /// <summary>機体の部品に Tb20eContactLogger を付け、この試験の接触の記録へ書かせる。</summary>
+    void AttachContactLogger(GameObject go)
+    {
+        // ?? は使わない（エディタの GetComponent は見つからない時に Unity 流の「null に等しい」物を返すため）
+        var logger = go.GetComponent<Tb20eContactLogger>();
+        if (logger == null) logger = go.AddComponent<Tb20eContactLogger>();
+        logger.sink = contacts;
+        logger.machineRoot = controller.transform;
+    }
+
+    /// <summary>
+    /// 前回の呼び出しから SoilParticleSettings が地形の高さを当たり判定へ写したか（syncPeriod ごとに
+    /// 経過時間を 0 に戻すので、値が減ったら写した）。読めない時は false。
+    /// </summary>
+    bool SoilSynced()
+    {
+        if (soilSettings == null || soilTimeElapsed == null) return false;
+        float elapsed = (float)soilTimeElapsed.GetValue(soilSettings);
+        bool synced = elapsed < prevSoilElapsed;
+        prevSoilElapsed = elapsed;
+        return synced;
+    }
+
+    /// <summary>SoilParticleSettings が管理している土の粒の数。読めない時は -1。</summary>
+    int SoilRockCount()
+    {
+        if (soilSettings == null || soilRocks == null) return -1;
+        return soilRocks.GetValue(soilSettings) is System.Collections.ICollection list ? list.Count : -1;
     }
 
     /// <summary>旋回を始めた時からの旋回角の変化の大きさ [deg]。</summary>
@@ -420,6 +481,9 @@ public class Tb20eDigSwingTest : MonoBehaviour
         if (csv == null) return;
         Directory.CreateDirectory(BridgeDir);
         File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.csv"), csv.ToString());
+        File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.contacts.csv"), contacts.ToString());
+        // 終了後（Exit までの間）に届く接触の通知は書かない
+        foreach (var logger in controller.GetComponentsInChildren<Tb20eContactLogger>(true)) logger.sink = null;
         float settle = RollSettleTime(out float finalRoll);
         var summary = new StringBuilder($"label={label}\n");
         summary.Append(DriveReport());
