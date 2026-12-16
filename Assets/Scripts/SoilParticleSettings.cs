@@ -112,6 +112,12 @@ public class SoilParticleSettings : MonoBehaviour
     [Tooltip("地面の自然崩壊をシミュレートする際に用いるノイズの大きさ")]
     public int m_ReposeJitter = 0;
 
+    [Tooltip("機体（Rigidbody / ArticulationBody を持つ当たり判定）が地面近くにある場所へは、こぼれた粒を地形として戻さない")]
+    public bool excludeDepositUnderBodies = true;
+
+    [Tooltip("excludeDepositUnderBodies で機体とみなす高さの範囲(m、地表から)。地面から始まる履帯（TB20e は高さ約 0.36 m）の下部が入り、上部旋回体の底（地上約 0.4 m 以上）は入らない高さ")]
+    public float depositBodyClearance = 0.3f;
+
     [Tooltip("heightmapを同期する間隔(秒)")]
     public float syncPeriod = 1.0f;
 
@@ -297,9 +303,48 @@ public class SoilParticleSettings : MonoBehaviour
                 return;
             }
         }
+        // 機体（履帯など）が載っている場所へは地形として戻さず、粒を消すだけにする。
+        // 地形の盛り上がりは 3×3 セル（約 0.6 m 四方）へ一度に足されるため、こぼれた粒が履帯の下や脇で
+        // 地形へ戻ると、硬い履帯の当たり判定が数 mm〜数 cm の段差に載り、旋回で重心が横へ動くたびに
+        // 車体がロール方向へ揺れる（2026-12-16、Tb20eDigSwingTest の "_cycles2" と "_nodeposit" の比較で確認）。
+        // 実機では、履帯の下に落ちた少量のほぐれた土は接地圧（TB20e 仕様 32.1 kPa）で押しつぶされ、
+        // 機体を傾けるほどの段差にはならない。硬い TerrainCollider ではこの締め固めを表せないので、
+        // 機体の下に盛らないことで近似する。消える体積は粒 1 個分（数 L 未満）で、掘削量全体に比べて小さい。
+        if (excludeDepositUnderBodies && IsDepositUnderBody(rock.transform.position, rock))
+        {
+            Destroy(rock);
+            rocks.Remove(rock);
+            return;
+        }
         ModifyTerrain(rock.transform.position, particle_volume);
         Destroy(rock);
         rocks.Remove(rock);
+    }
+
+    /// <summary>
+    /// 粒を地形へ戻す時に盛り上げる範囲（Dig.compute の 3×3 セル）に、粒以外の動く物体
+    /// （Rigidbody か ArticulationBody を持つ当たり判定。TB20e では履帯・ブレード）が地面の近くで重なるかを返す。
+    /// </summary>
+    /// <param name="point">粒の位置（ワールド座標）。</param>
+    /// <param name="rock">調べる粒自身（判定から除く）。</param>
+    /// <returns>重なる物体があれば true（その場所へは盛らない）。</returns>
+    private bool IsDepositUnderBody(Vector3 point, GameObject rock)
+    {
+        var terrain = GetComponent<Terrain>();
+        var terrainData = terrain.terrainData;
+        // 盛り上げる範囲の半分の幅 [m]。Dig.compute が中心セルの前後左右 1 セルまで高さを足すので 1.5 セル分。
+        float cell = terrainData.size.x / (terrainData.heightmapResolution - 1);
+        float halfWidth = 1.5f * cell;
+        float groundY = terrain.SampleHeight(point) + terrain.transform.position.y;
+        // 地表から depositBodyClearance の高さまでを調べる。上部旋回体の底やブームなど、地面から離れた部品は数えない。
+        var center = new Vector3(point.x, groundY + depositBodyClearance * 0.5f, point.z);
+        var halfExtents = new Vector3(halfWidth, depositBodyClearance * 0.5f, halfWidth);
+        foreach (var col in Physics.OverlapBox(center, halfExtents, Quaternion.identity, ~0, QueryTriggerInteraction.Ignore))
+        {
+            if (col.gameObject == rock || col.GetComponent<RockObjectDetector>() != null) continue;
+            if (col.attachedRigidbody != null || col.attachedArticulationBody != null) return true;
+        }
+        return false;
     }
 
     [BurstCompile]
