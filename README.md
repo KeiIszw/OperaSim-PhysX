@@ -145,6 +145,24 @@ TB20eのbody・boom・armに設定した`ConfigurableIMUPublisher`は、角度fe
 > **Note**
 > `Tb20eLeverController`が有効な対象軸は、`JointPosController`、`FollowJointTrajectoryAction`、`Com3FrontController`、`FrontDriveGainParamSubscriber`の操作対象から除外します。これらの初期化による位置サーボ復活・指令競合を防ぎます。従来の位置制御に戻す場合は、Play停止後にレバーコンポーネントを無効化し、Driveゲインを設定して再起動してください。
 
+### TB20eのキーボード操作
+
+Play中は、`Tb20eKeyboardLever`（`Tb20eLeverController`を持つ機体へ自動で付与）で上部作業機をキーボードから動かせます。ROSを経由せず、キー入力は上のレバー入力と同じ経路（レバー量 -100〜100）へ渡すので、中立保持・逆流防止・応答遅れの模擬もROS操作と同じに効きます。押している間はレバー100%、離せば0（中立保持）です。走行（履帯）とブレードは対象外です。
+
+| キー | 動き | キー | 動き |
+| ---- | ---- | ---- | ---- |
+| W | アーム出し（ダンプ側） | I | ブーム下げ |
+| S | アーム引き（掘削側） | K | ブーム上げ |
+| A | 左旋回 | J | バケット掘削（巻き込み） |
+| D | 右旋回 | L | バケットダンプ |
+
+- キーは`Tb20eKeyboardLever`のInspectorで変更できます。同じ軸の正負キーを同時に押すと0、別の軸は同時に操作できます。
+- 視点カメラの移動（W/A/S/D/Q/E）は **Shift を押している間だけ**有効です。Shiftを押している間は建機操作キーを無視し、Shift中に押されたキーは一度離すまで建機に使いません（Shift+Wの後にShiftだけ離しても前進しません）。
+- ROSのレバー指令が`commandTimeoutSeconds`以内に1軸でも届いている間は、キー入力を全軸で無効にします。
+- アプリのフォーカスを失った時・部品を無効にした時は全軸0にします。
+- 旧`articulationCtrl`（I/K/J/Lで関節を直接動かす）は両シーンで無効のままにしてください。
+- 自動試験: `Tb20eKeyboardTestRunner.Run`（`-keyboardTestScene`、`-keyboardTestLabel`）が`Tb20eKeyboardTest`を流し、結果を`<一時フォルダ>/tb20e_unity_bridge/keyboard_test_<ラベル>.txt`へ書きます。
+
 ### 関節トルクセンサの有効化
 
 各ゲームオブジェクトに設定された`Joint State Publisher`スクリプトの`Enable Joint Effort Sensor`をチェックすることで、joint_statesトピックからeffort値を出力させることができます。

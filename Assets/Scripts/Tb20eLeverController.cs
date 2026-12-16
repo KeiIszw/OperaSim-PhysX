@@ -86,6 +86,14 @@ public class Tb20eLeverController : MonoBehaviour
 
         [NonSerialized]
         internal bool hasReceivedMessage;
+
+        // ROS から最後に受信した時刻。キー入力（SubmitKeyboardLevers）では更新しない。
+        // キー入力が ROS 指令を上書きしないよう、ROS が来ているかの判定にだけ使う。
+        [NonSerialized]
+        internal double lastRosMessageTime;
+
+        [NonSerialized]
+        internal bool hasRosMessage;
     }
 
     [Header("Lever Axes")]
@@ -202,9 +210,56 @@ public class Tb20eLeverController : MonoBehaviour
         ros.Subscribe<Float64Msg>(preprocessedTopicName, message => OnLeverCommand(axis, message));
     }
 
+    /// <summary>
+    /// どれか 1 軸でも、commandTimeoutSeconds 以内に ROS のレバー指令が届いていれば true。
+    /// キーボード操作（Tb20eKeyboardLever）が、ROS 指令を上書きしないための判定。
+    /// 値が不正で軸が止められた指令も、ROS が生きている印として数える。
+    /// </summary>
+    public bool HasRecentRosCommand()
+    {
+        double now = Time.timeAsDouble;
+        return IsRosCommandRecent(boom, now) || IsRosCommandRecent(arm, now)
+            || IsRosCommandRecent(bucket, now) || IsRosCommandRecent(swing, now);
+    }
+
+    private bool IsRosCommandRecent(LeverAxis axis, double now)
+    {
+        return axis != null && axis.hasRosMessage
+            && now - axis.lastRosMessageTime <= commandTimeoutSeconds;
+    }
+
+    /// <summary>
+    /// キーボードのレバー量 [%]（-100〜100）を、ROS 指令と同じ経路（最新のレバー入力）へ渡す。
+    /// 物理更新ごとに呼ぶ前提で、受信時刻も更新するのでタイムアウトで途切れない。
+    /// 離した（0）時も呼び続けることで、不感帯内の中立として中立保持へ入る。
+    /// ROS の指令が来ている間の判定は呼び出し側（HasRecentRosCommand）が行う。
+    /// 非常停止中は何もしない。
+    /// </summary>
+    public void SubmitKeyboardLevers(float boomLever, float armLever, float bucketLever, float swingLever)
+    {
+        if (emergencyStop != null && emergencyStop.isEmergencyStop) return;
+
+        double now = Time.timeAsDouble;
+        SubmitKeyboardLever(boom, boomLever, now);
+        SubmitKeyboardLever(arm, armLever, now);
+        SubmitKeyboardLever(bucket, bucketLever, now);
+        SubmitKeyboardLever(swing, swingLever, now);
+    }
+
+    private static void SubmitKeyboardLever(LeverAxis axis, float lever, double now)
+    {
+        if (axis == null) return;
+        axis.latestLeverInput = Mathf.Clamp(lever, -100.0f, 100.0f);
+        axis.lastMessageTime = now;
+        axis.hasReceivedMessage = true;
+    }
+
     private void OnLeverCommand(LeverAxis axis, Float64Msg message)
     {
         if (!isActiveAndEnabled) return;
+
+        axis.lastRosMessageTime = Time.timeAsDouble;
+        axis.hasRosMessage = true;
 
         if (message == null || double.IsNaN(message.data) || double.IsInfinity(message.data))
         {
