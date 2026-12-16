@@ -118,6 +118,9 @@ public class SoilParticleSettings : MonoBehaviour
     [Tooltip("excludeDepositUnderBodies で機体とみなす高さの範囲(m、地表から)。地面から始まる履帯（TB20e は高さ約 0.36 m）の下部が入り、上部旋回体の底（地上約 0.4 m 以上）は入らない高さ")]
     public float depositBodyClearance = 0.3f;
 
+    [Tooltip("TB20e の履帯（Tb20eCrawlerTracks が持つ Collider）と土の粒との衝突を無視する")]
+    public bool ignoreCrawlerParticleCollisions = true;
+
     [Tooltip("heightmapを同期する間隔(秒)")]
     public float syncPeriod = 1.0f;
 
@@ -125,6 +128,8 @@ public class SoilParticleSettings : MonoBehaviour
     public GameObject rockPrefab;
 
     private List<GameObject> rocks;
+    private readonly List<Collider> crawlerColliders = new List<Collider>();
+    private bool crawlerCollidersInitialized = false;
     private ConvexHullCalculator calc;
     private List<GameObject> buckets;
     private float particle_volume;
@@ -226,9 +231,61 @@ public class SoilParticleSettings : MonoBehaviour
         buckets.Remove(bucket);
     }
 
+    /// <summary>
+    /// シーン内の Tb20eCrawlerTracks が持つ左右の履帯区画 Collider を収集して保持する。
+    /// </summary>
+    private void RefreshCrawlerColliders()
+    {
+        crawlerColliders.Clear();
+        var seen = new HashSet<Collider>();
+        foreach (var tracks in FindObjectsOfType<Tb20eCrawlerTracks>(true))
+        {
+            if (tracks == null)
+                continue;
+            foreach (var col in tracks.leftTrack)
+            {
+                if (col != null && seen.Add(col))
+                    crawlerColliders.Add(col);
+            }
+            foreach (var col in tracks.rightTrack)
+            {
+                if (col != null && seen.Add(col))
+                    crawlerColliders.Add(col);
+            }
+        }
+        crawlerCollidersInitialized = true;
+    }
+
+    /// <summary>
+    /// 生成した土の粒と TB20e の履帯区画 Collider との衝突を無効化する。
+    /// 実機では履帯の接地圧（TB20e 仕様 32.1 kPa）でほぐれた土はつぶれるため車体を傾ける段差にならないが、
+    /// シミュレータ上の剛体粒子（半径 7 cm・0.1 kg）はつぶれず履帯が載ると旋回前から車体が傾く。
+    /// バケット・ブレード・地形との衝突は残すため、履帯の Collider のみ Physics.IgnoreCollision を設定する。
+    /// </summary>
+    private void IgnoreCrawlerCollisions(GameObject rock)
+    {
+        if (!ignoreCrawlerParticleCollisions || rock == null)
+            return;
+        if (!crawlerCollidersInitialized)
+            RefreshCrawlerColliders();
+        if (crawlerColliders.Count == 0)
+            return;
+        foreach (var rockCol in rock.GetComponentsInChildren<Collider>(true))
+        {
+            if (rockCol == null)
+                continue;
+            foreach (var trackCol in crawlerColliders)
+            {
+                if (trackCol != null)
+                    Physics.IgnoreCollision(rockCol, trackCol, true);
+            }
+        }
+    }
+
     private void CreateRock(Vector3 point)
     {
         var rock = Instantiate(rockPrefab);
+        IgnoreCrawlerCollisions(rock);
 
         rock.transform.parent = null;
         rock.transform.position = point;
@@ -446,6 +503,7 @@ public class SoilParticleSettings : MonoBehaviour
 
     private void Start()
     {
+        RefreshCrawlerColliders();
         var terrainData = gameObject.GetComponent<Terrain>().terrainData;
 
         originalHeights = terrainData.GetHeights(0, 0, terrainData.heightmapResolution, terrainData.heightmapResolution);
