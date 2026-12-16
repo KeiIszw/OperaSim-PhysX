@@ -8046,6 +8046,8 @@ MonoBehaviour:
   depositBodyClearance: 0.3
   ignoreCrawlerParticleCollisions: 1
   syncPeriod: 1
+  deferDepositWhileMachineMoves: 1
+  deferredDepositSettleSeconds: 3
   rockPrefab: {fileID: 1796672309}
 --- !u!114 &1392124487
 MonoBehaviour:

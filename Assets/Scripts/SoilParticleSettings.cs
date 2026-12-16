@@ -124,6 +124,48 @@ public class SoilParticleSettings : MonoBehaviour
     [Tooltip("heightmapを同期する間隔(秒)")]
     public float syncPeriod = 1.0f;
 
+    // 診断用（Tb20eDigSwingTest が読む。2026-12-17、掘削→旋回中の衝撃と地形の当たり判定の更新時刻を突き合わせるため）。
+    // ModifyTerrain が地形へ書いた回数と、syncPeriod ごとの機体周りの書き込みの回数。
+    [System.NonSerialized] public int diagModifyCount;
+    [System.NonSerialized] public int diagPeriodicSyncCount;
+    // true の間は地形の当たり判定（TerrainData）への書き込みを止める切り分け用の指定（試験だけが使う）。
+    [System.NonSerialized] public bool diagFreezeTerrainWrites;
+    [Tooltip("機体（TB20e）が動いている間は、こぼれた粒を地形へ戻さず粒のまま地面に残し、機体が静止してから戻す。" +
+             "地形の当たり判定を更新すると履帯との接触が作り直され、旋回中は車体が衝撃を受けるため")]
+    public bool deferDepositWhileMachineMoves = false;
+
+    [Tooltip("機体が静止してから、残していた粒を地形へ戻し始めるまでの時間(s)")]
+    public float deferredDepositSettleSeconds = 3.0f;
+
+    // ModifyTerrain の呼び出し元別の記録（診断用）。1 行 = 1 回: 時刻, 呼び出し元, 位置 x/z, 機体中心からの水平距離, 機体の下か
+    [System.NonSerialized] public readonly System.Text.StringBuilder diagModifyLog = new System.Text.StringBuilder();
+    [System.NonSerialized] public bool diagRecordModify;
+    private string diagCaller = "other";
+    private void DiagLogModify(string caller, Vector3 p)
+    {
+        diagCaller = caller;
+        if (!diagRecordModify) return;
+        Vector3 c = machineRigidbodies.Count > 0 && machineRigidbodies[0] != null ? machineRigidbodies[0].position : Vector3.zero;
+        bool under = false;
+        try { under = IsDepositUnderBody(p, null); } catch (System.Exception) { }
+        // 履帯の当たり判定（Tb20eCrawlerTracks の左右の列）までの水平距離の最小値 [m]。0 は履帯の真下（上から見て重なる）
+        float trackDist = float.PositiveInfinity;
+        foreach (var tr in FindObjectsOfType<Tb20eCrawlerTracks>())
+            foreach (var arr in new[] { tr.leftTrack, tr.rightTrack })
+                foreach (var col in arr)
+                {
+                    if (col == null) continue;
+                    var cp = col.ClosestPoint(new Vector3(p.x, col.bounds.center.y, p.z));
+                    trackDist = Mathf.Min(trackDist, Mathf.Sqrt((cp.x - p.x) * (cp.x - p.x) + (cp.z - p.z) * (cp.z - p.z)));
+                }
+        diagModifyLog.AppendLine(string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:F3},{1},{2:F3},{3:F3},{4:F3},{5},{6:F3}",
+            Time.time, caller, p.x, p.z, Mathf.Sqrt((p.x - c.x) * (p.x - c.x) + (p.z - c.z) * (p.z - c.z)), under ? 1 : 0, trackDist));
+    }
+
+    // 呼び出し元別に、地形の当たり判定への書き込みだけを止める切り分け用の指定（試験だけが使う）
+    [System.NonSerialized] public bool diagBlockDig, diagBlockDeposit;
+    [System.NonSerialized] public bool diagFreezePeriodicOnly; // true の時は diagFreezeTerrainWrites で機体周りの 1 s 同期だけ止める（ModifyTerrain は止めない）
+
     [Tooltip("生成する粒子のPefabを設定してください")]
     public GameObject rockPrefab;
 
@@ -314,6 +356,7 @@ public class SoilParticleSettings : MonoBehaviour
             var contact = other.GetContact(0);
             var terrainPoint = contact.point;
             var rockSpawnPoint = GetBucketInteriorSpawnPoint(terrainPoint, bucketPosition, contact.normal);
+            DiagLogModify("dig", terrainPoint);
             ModifyTerrain(terrainPoint, -particle_volume);
             CreateRock(rockSpawnPoint);
             last_created_time = now;
@@ -344,6 +387,7 @@ public class SoilParticleSettings : MonoBehaviour
         if (now - last_created_time > 0.01)
         {
             var point = other.ClosestPointOnBounds(bucketPosition);
+            DiagLogModify("dig_trigger", point);
             ModifyTerrain(point, -particle_volume);
             CreateRock(point);
             last_created_time = now;
@@ -360,6 +404,18 @@ public class SoilParticleSettings : MonoBehaviour
                 return;
             }
         }
+        // 機体が動いている間は、粒を地形へ戻さず粒のまま地面に残す（RockObjectDetector が毎物理更新でここを呼ぶので、
+        // 機体が静止して deferredDepositSettleSeconds 経てば自然に戻る）。
+        // 理由: 地形の高さを書くと、書いた範囲の大小や高さの変化の有無にかかわらず、TerrainCollider との接触が
+        // 作り直される。旋回中は車体が旋回の反力を履帯と地面の摩擦で受けているので、接触が作り直されて摩擦の
+        // 蓄えが解放されると、車体ヨー角速度が 20〜37°/s 跳ねる衝撃になる。
+        // （2026-12-17、Tb20eDigSwingTest "_cycles2" の _var1〜_var3 で、書き込み直後 30 ms 以内に履帯×地形の
+        // 接触途切れが出た割合は 53〜82%（旋回中の無作為な時刻では 11〜21%）。高さの変化を 0 にしても 81〜94%。
+        // 書き込みを保留すると旋回中の接触途切れは 0 回、ヨー角速度の最大は 1.3〜2.3°/s になった。）
+        // 静止後に戻す待ち時間は、旋回の反力と車体の揺れが収まる分（Tb20eDigSwingTest の旋回終了後のロールの収束）を見込む。
+        // 副作用: 作業中にこぼれた土は、作業の手が止まるまで粒のまま地面に残り、盛り上がりとして当たり判定に出ない。
+        if (deferDepositWhileMachineMoves && !IsMachineSettled())
+            return;
         // 機体（履帯など）が載っている場所へは地形として戻さず、粒を消すだけにする。
         // 地形の盛り上がりは 3×3 セル（約 0.6 m 四方）へ一度に足されるため、こぼれた粒が履帯の下や脇で
         // 地形へ戻ると、硬い履帯の当たり判定が数 mm〜数 cm の段差に載り、旋回で重心が横へ動くたびに
@@ -373,9 +429,77 @@ public class SoilParticleSettings : MonoBehaviour
             rocks.Remove(rock);
             return;
         }
+        DiagLogModify("deposit", rock.transform.position);
         ModifyTerrain(rock.transform.position, particle_volume);
         Destroy(rock);
         rocks.Remove(rock);
+    }
+
+    private readonly List<ArticulationBody> machineBodies = new List<ArticulationBody>();
+    private readonly List<Rigidbody> machineRigidbodies = new List<Rigidbody>();
+    private float machineSettledSeconds = 0.0f;
+    private float machineBodiesRetryTimer = 0.0f;
+    // 診断用（試験が CSV へ書く）: 機体の静止の継続時間 [s] と、動いているかの判定に使った最大の速度（線 [m/s]・角 [rad/s]）
+    public float DiagMachineSettledSeconds => machineSettledSeconds;
+    [System.NonSerialized] public float diagMachineMaxLinear, diagMachineMaxAngular;
+    [System.NonSerialized] public string diagMachineMaxLinearName = "", diagMachineMaxAngularName = "";
+    // 静止とみなす速度。完全に静止している時にも排土板（blade_link）の ArticulationBody が 0.022 m/s・0.025 rad/s ほど
+    // 揺らぐ（2026-12-17、Tb20eDigSwingTest の静止中の実測）ので、その約 1.7 倍に置く。
+    // 旋回の全速（20°/s ＝ 0.35 rad/s）やブーム・アームの動作は十分上回る。
+    private const float MachineSettledLinearSpeed = 0.04f;
+    private const float MachineSettledAngularSpeed = 0.04f;
+    // 機体が見つからない（まだ生成されていない）時に探し直す間隔 [s]
+    private const float MachineBodiesRetrySeconds = 2.0f;
+
+    /// <summary>機体が deferredDepositSettleSeconds 以上静止しているか。機体が無いシーンでは常に true。</summary>
+    private bool IsMachineSettled() => machineSettledSeconds >= deferredDepositSettleSeconds;
+
+    /// <summary>TB20e の履帯を持つ機体の ArticulationBody と Rigidbody を集める（旋回体・アームも含め、動いているかの判定に使う）。</summary>
+    private void RefreshMachineBodies()
+    {
+        machineBodies.Clear();
+        machineRigidbodies.Clear();
+        foreach (var tracks in FindObjectsOfType<Tb20eCrawlerTracks>(true))
+        {
+            // 車体は Rigidbody（旋回体・アームは ArticulationBody）なので両方を集める。土の粒の Rigidbody は除く。
+            var top = tracks.transform.root;
+            foreach (var ab in top.GetComponentsInChildren<ArticulationBody>(true))
+                if (!machineBodies.Contains(ab)) machineBodies.Add(ab);
+            foreach (var rb in top.GetComponentsInChildren<Rigidbody>(true))
+                if (rb.GetComponent<RockObjectDetector>() == null && !machineRigidbodies.Contains(rb)) machineRigidbodies.Add(rb);
+        }
+    }
+
+    /// <summary>毎物理更新で呼ぶ。機体のどこかが動いている間は静止時間を 0 に戻し、止まっている間は加算する。</summary>
+    private void UpdateMachineSettled()
+    {
+        if (machineBodies.Count == 0 && machineRigidbodies.Count == 0)
+        {
+            machineBodiesRetryTimer -= Time.fixedDeltaTime;
+            if (machineBodiesRetryTimer <= 0.0f)
+            {
+                RefreshMachineBodies();
+                machineBodiesRetryTimer = MachineBodiesRetrySeconds;
+            }
+        }
+        bool moving = false;
+        float maxLin = 0.0f, maxAng = 0.0f;
+        foreach (var ab in machineBodies)
+        {
+            if (ab == null) continue;
+            if (ab.velocity.magnitude > maxLin) { maxLin = ab.velocity.magnitude; diagMachineMaxLinearName = "AB:" + ab.name; }
+            if (ab.angularVelocity.magnitude > maxAng) { maxAng = ab.angularVelocity.magnitude; diagMachineMaxAngularName = "AB:" + ab.name; }
+        }
+        foreach (var rb in machineRigidbodies)
+        {
+            if (rb == null) continue;
+            if (rb.velocity.magnitude > maxLin) { maxLin = rb.velocity.magnitude; diagMachineMaxLinearName = "RB:" + rb.name; }
+            if (rb.angularVelocity.magnitude > maxAng) { maxAng = rb.angularVelocity.magnitude; diagMachineMaxAngularName = "RB:" + rb.name; }
+        }
+        moving = maxLin > MachineSettledLinearSpeed || maxAng > MachineSettledAngularSpeed;
+        diagMachineMaxLinear = maxLin;
+        diagMachineMaxAngular = maxAng;
+        machineSettledSeconds = moving ? 0.0f : machineSettledSeconds + Time.fixedDeltaTime;
     }
 
     /// <summary>
@@ -573,6 +697,13 @@ public class SoilParticleSettings : MonoBehaviour
 
         RenderTexture.active = heightmapRT0;
 
+        diagModifyCount++;
+        if ((diagFreezeTerrainWrites && !diagFreezePeriodicOnly) || (diagBlockDig && diagCaller.StartsWith("dig")) || (diagBlockDeposit && diagCaller.StartsWith("deposit")))
+        {
+            RenderTexture.active = prevRT;
+            return;
+        }
+
         RectInt rect = new RectInt(posXInTerrain - 10, posYInTerrain - 10, 20, 20);
         rect = ClampRectToBounds(rect, xRes, yRes);
         if (rect.width <= 0 || rect.height <= 0)
@@ -671,6 +802,7 @@ public class SoilParticleSettings : MonoBehaviour
             return;
 
         UpdateStickForce();
+        UpdateMachineSettled();
 
         var terrainData = gameObject.GetComponent<Terrain>().terrainData;
 
@@ -692,10 +824,11 @@ public class SoilParticleSettings : MonoBehaviour
             //Debug.Log("SoilParticle sync.");
 
             RenderTexture.active = heightmapRT1;
+            diagPeriodicSyncCount++;
 
             foreach (var robot in GameObject.FindGameObjectsWithTag("robot"))
             {
-                if (robot.activeInHierarchy)
+                if (robot.activeInHierarchy && !diagFreezeTerrainWrites)
                 {
                     Component base_link = null;
                     try
