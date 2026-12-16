@@ -8044,6 +8044,7 @@ MonoBehaviour:
   m_ReposeJitter: 0
   excludeDepositUnderBodies: 1
   depositBodyClearance: 0.3
+  ignoreCrawlerParticleCollisions: 1
   syncPeriod: 1
   rockPrefab: {fileID: 1796672309}
 --- !u!114 &1392124487
@@ -12066,7 +12067,7 @@ MonoBehaviour:
     topicName: /TB20e_0/manipulated_swing_lever
     targetArticulationBody: {fileID: 1801097604}
     positiveDirectionSign: -1
-    fullLeverTargetSpeedDegPerSecond: 45.6
+    fullLeverTargetSpeedDegPerSecond: 20
     negativeSpeedRatio: 1
     deadbandPercent: 0
     deadTimeSeconds: 0
