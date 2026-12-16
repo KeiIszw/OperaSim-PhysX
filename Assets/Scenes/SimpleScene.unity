@@ -8042,6 +8042,8 @@ MonoBehaviour:
   bucketSpawnInset: 0.25
   m_AngleOfRepose: {x: 30, y: 45}
   m_ReposeJitter: 0
+  excludeDepositUnderBodies: 1
+  depositBodyClearance: 0.3
   syncPeriod: 1
   rockPrefab: {fileID: 1796672309}
 --- !u!114 &1392124487
@@ -9987,8 +9989,8 @@ ArticulationBody:
     lowerLimit: 0
     upperLimit: 0
     stiffness: 0
-    damping: 10000
-    forceLimit: 68000
+    damping: 32668.646
+    forceLimit: 2600
     target: 0
     targetVelocity: 0
     driveType: 0
@@ -12064,12 +12066,12 @@ MonoBehaviour:
     topicName: /TB20e_0/manipulated_swing_lever
     targetArticulationBody: {fileID: 1801097604}
     positiveDirectionSign: -1
-    fullLeverTargetSpeedDegPerSecond: 20
+    fullLeverTargetSpeedDegPerSecond: 45.6
     negativeSpeedRatio: 1
     deadbandPercent: 0
     deadTimeSeconds: 0
     responseTimeSeconds: 0
-    velocityResistance: 10000
+    velocityResistance: 32668.646
     neutralHoldEnabled: 1
     neutralHoldStiffness: 1000000
     backflowBlockEnabled: 1

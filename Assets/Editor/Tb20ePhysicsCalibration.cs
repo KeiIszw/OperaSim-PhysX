@@ -72,6 +72,15 @@ public static class Tb20ePhysicsCalibration
     const float BladeHoldStiffness = 200000f;
     const float BladeHoldDamping = 10000f;
     const float BladeHoldForceLimit = 100000f;
+    // 旋回: 速度は仕様の旋回速度 7.6 rpm（TB20e Brochure 2024年4月版「Slew Speed」）。全レバーでこの速度にする。
+    const float SwingSpeedRpm = 7.6f;
+    // 旋回の最大トルク [N·m]。TB20e と同じ 2 t 級の公開仕様では旋回トルクが見つからなかった（2026-12-16 に
+    // Takeuchi・Kubota・Volvo・Wacker Neuson の 1.8〜2 t 級を検索。載っているのは旋回速度だけ）。そこで
+    // 旋回トルクを公開している Volvo EW65（6.5 t 級、12.3 kN·m）から、質量の 4/3 乗で換算した推定値
+    // 12.3 kN·m × (2,011 kg / 6,500 kg)^(4/3) ≈ 2.6 kN·m を使う（推定。4/3 乗は、寸法が質量の 1/3 乗に比例し、
+    // 旋回輪の径と油圧モータの押しのけ容積が寸法の 4 乗/3 乗程度で効くとみた目安）。以前の 68,000 N·m は
+    // 実機の約 26 倍で、土に刺さったバケットを無理に横へ振れてしまい、車体が大きくロール・ヨーした。
+    const float SwingMaxTorque = 2600f;
 
     /// <summary>バッチモード用。2つのシーンに適用して保存する。</summary>
     public static void ApplyToScenes()
@@ -163,6 +172,10 @@ public static class Tb20ePhysicsCalibration
         SetAxis(controller.boom, boomTorque, report, "boom");
         SetAxis(controller.arm, armTorque, report, "arm");
         SetAxis(controller.bucket, bucketTorque, report, "bucket");
+        // 旋回: 速度を仕様値にしてから、最大トルクと速度係数を同じ式で決める（係数は全速に依存するため順序が大事）
+        report.AppendLine($"swing: fullLeverTargetSpeedDegPerSecond {controller.swing.fullLeverTargetSpeedDegPerSecond} -> {SwingSpeedRpm * 6f}");
+        controller.swing.fullLeverTargetSpeedDegPerSecond = SwingSpeedRpm * 6f;
+        SetAxis(controller.swing, SwingMaxTorque, report, "swing");
         EditorUtility.SetDirty(controller);
 
         // 5. ブレードの保持剛性: 質量を 70 kg へ増やした分、自重で下がって地面に当たらないよう保持を強める
