@@ -33,6 +33,13 @@
 //                   機体の周りの地面が盛り上がる影響だけを外して比べられる。
 //   "_depositall"   SoilParticleSettings.excludeDepositUnderBodies を false にする（機体の下にもこぼれた土を盛る、
 //                   対策前の動作）。対策の有無を同じコードで比べるため。
+//   "_freezeterrain" 旋回系の段（swing/hold/swing_back）の間だけ、SoilParticleSettings の地形の当たり判定への書き込みを止める
+//                   （粒の回収・掘削・機体周りの 1 s 同期。衝撃が地形の更新で起きるかの切り分け用）。
+//   "_freezelast"  "_freezeterrain" を最後の周回だけにする。"_freezesync" は最後の周回で機体周りの 1 s 同期だけ止める。
+//   "_blockdig" / "_blockdep"  最後の周回の旋回系の段だけ、掘削側／粒の回収側の ModifyTerrain の書き込みを止める。
+//   "_defer" / "_nodefer"  SoilParticleSettings.deferDepositWhileMachineMoves を true / false にする（機体が動いている間は粒を地形へ戻さない、の有無。
+//                   SimpleScene の既定は true）。
+//   "_dsettle<s>"  上の保留で、機体の静止から粒を戻し始めるまでの時間 deferredDepositSettleSeconds を s にする。
 //   "_collidecrawler" SoilParticleSettings.ignoreCrawlerParticleCollisions を false にする（粒と履帯を衝突させる、
 //                   対策前の動作）。
 //   "_coff<m>"      Physics.defaultContactOffset と履帯 Collider.contactOffset をこの値にする [m]。
@@ -111,7 +118,8 @@ public class Tb20eDigSwingTest : MonoBehaviour
     float swingLeverPercent = 100f;
     int cyclesRemaining = 1;
     float boomUpSeconds = BoomUpSeconds, bucketCurlLever = BucketCurlLever, curlSeconds = CurlSeconds;
-    bool dropSoil, noDeposit;
+    bool dropSoil, noDeposit, freezeTerrain, freezeLastOnly, freezePeriodicOnly, blockDig, blockDeposit;
+    int prevModifyCount, prevPeriodicSyncCount;
     // "_nodeposit" で粒を消す距離 [m]。SoilParticleSettings が地形へ戻す条件（2 m 以上）より少し手前。
     const float NoDepositDistance = 1.9f;
     string phase = "settle";
@@ -152,6 +160,15 @@ public class Tb20eDigSwingTest : MonoBehaviour
         // 2. ラベルの比較用指定をこの Play の間だけ当てる
         dropSoil = label.Contains("_dropsoil");
         noDeposit = label.Contains("_nodeposit");
+        freezeTerrain = label.Contains("_freezeterrain") || label.Contains("_freezelast") || label.Contains("_freezesync");
+        freezeLastOnly = label.Contains("_freezelast") || label.Contains("_freezesync");
+        freezePeriodicOnly = label.Contains("_freezesync");
+        blockDig = label.Contains("_blockdig");
+        foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.diagRecordModify = true;
+        blockDeposit = label.Contains("_blockdep");
+        if (label.Contains("_nodefer")) foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.deferDepositWhileMachineMoves = false;
+        if (label.Contains("_defer")) foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.deferDepositWhileMachineMoves = true;
+        { float ds; if (TryLabelNumber("_dsettle", out ds)) foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.deferredDepositSettleSeconds = ds; }
         if (label.Contains("_depositall"))
             foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.excludeDepositUnderBodies = false;
         if (label.Contains("_collidecrawler"))
@@ -205,7 +222,7 @@ public class Tb20eDigSwingTest : MonoBehaviour
                                 "swing_deg,swing_vel_degps,chassis_yaw_deg,chassis_yaw_rate_degps,tip_below_ground_m,reach_m," +
                                 "boom_deg,arm_deg,bucket_deg,payload_rocks,payload_mass_kg,total_rocks,com_fwd_m,com_lat_m," +
                                 "terrain_left_front_m,terrain_left_rear_m,terrain_right_front_m,terrain_right_rear_m," +
-                                "swing_drive_force_Nm,swing_holding,swing_block,soil_sync,soil_rocks\n");
+                                "swing_drive_force_Nm,swing_holding,swing_block,soil_sync,soil_rocks,soil_modify,soil_psync,settled_s,mach_lin,mach_ang\n");
         Debug.Log($"Tb20eDigSwingTest[{label}]: start\n{DriveReport()}");
     }
 
@@ -214,6 +231,21 @@ public class Tb20eDigSwingTest : MonoBehaviour
         if (csv == null) return;
         float t = Time.time - startTime;
         stepCount++;
+        // "_freezeterrain": 旋回系の段の間だけ、地形の当たり判定への書き込みを止める（原因の切り分け用）
+        if (freezeTerrain && soilSettings != null)
+        {
+            soilSettings.diagFreezePeriodicOnly = freezePeriodicOnly;
+            // 旋回系の段のうち最後の周回（測定対象）だけ止める。途中の周回で止めると地形が食い違い車体が転倒した（2026-12-17）
+            soilSettings.diagFreezeTerrainWrites = (!freezeLastOnly || cyclesRemaining <= 1) && (phase == "swing" || phase == "hold" || phase == "swing_back");
+        }
+        if ((blockDig || blockDeposit) && soilSettings != null)
+        {
+            bool lastSwing = cyclesRemaining <= 1 && (phase == "swing" || phase == "hold" || phase == "swing_back");
+            soilSettings.diagBlockDig = blockDig && lastSwing;
+            soilSettings.diagBlockDeposit = blockDeposit && lastSwing;
+        }
+        if (stepCount == 300 && soilSettings != null)
+            Debug.Log($"Tb20eDigSwingTest[{label}]: machine max speeds at rest lin={soilSettings.diagMachineMaxLinear} ({soilSettings.diagMachineMaxLinearName}) ang={soilSettings.diagMachineMaxAngular} ({soilSettings.diagMachineMaxAngularName})");
         if (noDeposit) RemoveRocksAwayFromBucket();
         if (stepCount % PayloadCountInterval == 1) CountPayload();
 
@@ -252,7 +284,9 @@ public class Tb20eDigSwingTest : MonoBehaviour
             F(TerrainUnderTrack(leftTrack, 1)), F(TerrainUnderTrack(leftTrack, -1)),
             F(TerrainUnderTrack(rightTrack, 1)), F(TerrainUnderTrack(rightTrack, -1)),
             F(swingBody.driveForce[0]), controller.swing.isHolding ? "1" : "0", controller.swing.blockEngaged ? "1" : "0",
-            SoilSynced() ? "1" : "0", SoilRockCount().ToString(CultureInfo.InvariantCulture)));
+            SoilSynced() ? "1" : "0", SoilRockCount().ToString(CultureInfo.InvariantCulture),
+            SoilWriteDelta(true).ToString(CultureInfo.InvariantCulture), SoilWriteDelta(false).ToString(CultureInfo.InvariantCulture),
+            F(soilSettings != null ? soilSettings.DiagMachineSettledSeconds : -1f), F(soilSettings != null ? soilSettings.diagMachineMaxLinear : -1f), F(soilSettings != null ? soilSettings.diagMachineMaxAngular : -1f)));
         csv.AppendLine();
     }
 
@@ -396,6 +430,16 @@ public class Tb20eDigSwingTest : MonoBehaviour
         return synced;
     }
 
+    /// <summary>前回の呼び出しから SoilParticleSettings が地形へ書いた回数（modify=true: 掘削・粒回収、false: syncPeriod ごとの機体周り）。</summary>
+    int SoilWriteDelta(bool modify)
+    {
+        if (soilSettings == null) return 0;
+        int now = modify ? soilSettings.diagModifyCount : soilSettings.diagPeriodicSyncCount;
+        int d = now - (modify ? prevModifyCount : prevPeriodicSyncCount);
+        if (modify) prevModifyCount = now; else prevPeriodicSyncCount = now;
+        return d;
+    }
+
     /// <summary>SoilParticleSettings が管理している土の粒の数。読めない時は -1。</summary>
     int SoilRockCount()
     {
@@ -513,6 +557,7 @@ public class Tb20eDigSwingTest : MonoBehaviour
         Directory.CreateDirectory(BridgeDir);
         File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.csv"), csv.ToString());
         File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.contacts.csv"), contacts.ToString());
+        if (soilSettings != null) File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.modify.csv"), "t,caller,x,z,dist_m,under_body,track_dist_m\n" + soilSettings.diagModifyLog);
         // 終了後（Exit までの間）に届く接触の通知は書かない
         foreach (var logger in controller.GetComponentsInChildren<Tb20eContactLogger>(true)) logger.sink = null;
         float settle = RollSettleTime(out float finalRoll);
