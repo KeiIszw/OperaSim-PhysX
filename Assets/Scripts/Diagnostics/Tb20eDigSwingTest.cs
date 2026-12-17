@@ -45,6 +45,13 @@
 //   "_coff<m>"      Physics.defaultContactOffset と履帯 Collider.contactOffset をこの値にする [m]。
 //   "_depen<m/s>"   Physics.defaultMaxDepenetrationVelocity と車体・関節の maxDepenetrationVelocity をこの値にする [m/s]。
 //   "_iter<回>"     Physics と車体・関節の solverIterations / solverVelocityIterations をこの値にする。
+//   "_soilrest"     掘削の段（アーム伸ばし→ブーム下げ）のあと、巻き込みへは進まず、レバーを 0 にして 3 s 静止して終わる。
+//                   バケットを地面に載せたまま静止した時の沈み込み（土の硬さの比較）を測る。刃先の深さは "_restdepth<m>"
+//                   （地表から下向きを正、既定は DigDepthMeters＝0.25）。接触力と掘削の記録（soil_contacts.csv）も書く。
+//   "_restcontact"  "_soilrest" の刃先を下げる段を、バケットが地形に最初に触れた物理更新で終える（実機の「接地で止める」と同じ。
+//                   深さ指定ではなく接触で止めた後の沈み込みを測る）。"_restlever<%>" で下げるレバーの量（既定 100）を変える。
+//   "_restpress<s>" "_restcontact" で接触した後も、ブームを下げるレバーを s 秒続けてから止める（通過点実行の「接地中に動かす」を
+//                   まねる。接触で即止めると載せているだけで力がほぼ 0 になる）。止めた後の 3 s の沈み込みを測る。
 //   "_bucketrev"    巻き込みのバケットレバーの向きを逆にする（向きの確認用）。
 //   "_var<n>"       最初の待ち時間を n × 0.1 s 延ばす。物理は同じ入力なら毎回同じ結果になる
 //                   （2026-12-16 に同じラベル 2 回で全く同じ値を確認）ので、同じ条件の独立な試行の代わりに
@@ -117,6 +124,13 @@ public class Tb20eDigSwingTest : MonoBehaviour
     float startTime, groundY, swingStartDeg, chassisYawStartDeg;
     float swingLeverPercent = 100f;
     int cyclesRemaining = 1;
+    // "_soilrest": 静止して沈み込みを測るだけの試験（土の硬さの比較）。restDepthMeters は刃先を地表から下げる深さ [m]。
+    bool soilRest;
+    float restDepthMeters = DigDepthMeters;
+    const float SoilRestSeconds = 3.0f;
+    bool restContact;
+    float restPressSeconds;
+    float restLever = BoomDownLever;
     float boomUpSeconds = BoomUpSeconds, bucketCurlLever = BucketCurlLever, curlSeconds = CurlSeconds;
     bool dropSoil, noDeposit, freezeTerrain, freezeLastOnly, freezePeriodicOnly, blockDig, blockDeposit;
     int prevModifyCount, prevPeriodicSyncCount;
@@ -181,6 +195,13 @@ public class Tb20eDigSwingTest : MonoBehaviour
         if (TryLabelNumber("_swf", out v)) { var d = swingBody.xDrive; d.forceLimit = v; swingBody.xDrive = d; }
         if (TryLabelNumber("_boomup", out v)) boomUpSeconds = v;
         if (TryLabelNumber("_curl", out v)) curlSeconds = v;
+        soilRest = label.Contains("_soilrest");
+        if (TryLabelNumber("_restdepth", out v)) restDepthMeters = v;
+        restContact = label.Contains("_restcontact");
+        if (TryLabelNumber("_restpress", out v)) restPressSeconds = v;
+        if (TryLabelNumber("_restlever", out v)) restLever = -v;
+        // 接触力と掘削の記録（診断。掘削の動作は変えない）は、この試験では常に取る
+        foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.diagRecordContacts = true;
         if (TryLabelNumber("_cycles", out v)) cyclesRemaining = Mathf.Max(1, Mathf.RoundToInt(v));
         if (label.Contains("_bucketrev")) bucketCurlLever = -BucketCurlLever;
         if (TryLabelNumber("_var", out v)) settleSeconds = SettleSeconds + v * VariationStepSeconds;
@@ -307,9 +328,17 @@ public class Tb20eDigSwingTest : MonoBehaviour
                 if (HorizontalReach() >= DigReachMeters || inPhase >= ReachMaxSeconds) Next("boom_down", t);
                 return true;
             case "boom_down":
-                boomLever = BoomDownLever;
-                if (groundY - tip.position.y >= DigDepthMeters || inPhase >= BoomDownMaxSeconds) Next("curl", t);
+                boomLever = soilRest ? restLever : BoomDownLever;
+                if ((soilRest && restContact && soilSettings != null && soilSettings.diagContactCalls > 0) ||
+                    groundY - tip.position.y >= (soilRest ? restDepthMeters : DigDepthMeters) || inPhase >= (soilRest ? 3f * BoomDownMaxSeconds : BoomDownMaxSeconds)) Next(soilRest ? (restPressSeconds > 0f ? "press" : "soilrest") : "curl", t);
                 return true;
+            case "press":
+                boomLever = restLever;
+                if (inPhase >= restPressSeconds) Next("soilrest", t);
+                return true;
+            case "soilrest":
+                // レバーを 0 にして静止し、刃先の沈み込みを見る（CSV の tip_below_ground_m）
+                return inPhase < SoilRestSeconds;
             case "curl":
                 // アームを引いて刃先を手前へ引きずり、同時にバケットを巻き込んで土を抱える
                 armLever = -ArmExtendLever;
@@ -557,6 +586,7 @@ public class Tb20eDigSwingTest : MonoBehaviour
         Directory.CreateDirectory(BridgeDir);
         File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.csv"), csv.ToString());
         File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.contacts.csv"), contacts.ToString());
+        if (soilSettings != null) soilSettings.DumpDiagContacts(Path.Combine(BridgeDir, $"motion_test_{label}.soil.csv"));
         if (soilSettings != null) File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.modify.csv"), "t,caller,x,z,dist_m,under_body,track_dist_m\n" + soilSettings.diagModifyLog);
         // 終了後（Exit までの間）に届く接触の通知は書かない
         foreach (var logger in controller.GetComponentsInChildren<Tb20eContactLogger>(true)) logger.sink = null;
@@ -566,6 +596,10 @@ public class Tb20eDigSwingTest : MonoBehaviour
         summary.AppendLine($"payload_at_swing_start rocks={F(payloadCountAtSwingStart)} mass_kg={F(payloadAtSwingStartKg)} total_rocks={totalRocks}");
         summary.AppendLine($"swing_start_t={F(swingStartTime)} release_t={F(releaseTime)} swing_at_release_deg={F(swingAtRelease)} " +
                            $"swing_final_deg={F(SwingFromStartDeg())} max_swing_accel_degps2={F(maxSwingAccelDegps2)} max_chassis_yaw_rate_degps={F(maxChassisYawRateDegps)}");
+        if (soilSettings != null)
+            summary.AppendLine($"soil hardness={soilSettings.hardnessPreset} threshold_N={F(soilSettings.EffectiveDigThresholdN)} rate_m3_per_Ns={soilSettings.EffectiveDigVolumeRate.ToString("G4", CultureInfo.InvariantCulture)} " +
+                               $"dig_events={soilSettings.diagDigEvents} rocks_spawned={soilSettings.diagRocksSpawned} removed_m3={F(soilSettings.diagRemovedVolume)} " +
+                               $"contact_calls={soilSettings.diagContactCalls} max_contact_force_N={F(soilSettings.diagMaxContactForceN)} below_threshold_calls={soilSettings.diagBelowThresholdCalls}");
         summary.AppendLine($"roll_at_swing_start_deg={F(rollAtSwingStart)} roll_max_dev_swing_deg={F(maxRollDevSwing)} " +
                            $"roll_max_dev_hold_deg={F(maxRollDevHold)} roll_final_deg={F(finalRoll)} roll_settle_s={F(settle)} " +
                            $"pitch_max_dev_swing_deg={F(maxPitchDevSwing)} pitch_max_dev_hold_deg={F(maxPitchDevHold)}");
