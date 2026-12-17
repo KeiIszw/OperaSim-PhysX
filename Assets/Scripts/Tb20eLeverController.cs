@@ -9,9 +9,33 @@ using UnityEngine;
 /// 操作中も、指令と逆向きへ押し戻す外力には位置保持と同じばねで抵抗する（逆流防止）。
 /// これがないと、保持中の小さな補正レバー（数%）で中立保持が外れ、速度差×velocityResistance の
 /// 弱い力しか残らず、掘削の反力で関節が10°以上押し流される（2026-11-13の掘削試験）。
+/// また、任意で操作中の停止時トルク上限（xDrive.forceLimit）をレバー量の関数にでき、
+/// 速度駆動と逆流防止ばねの両方に同じ上限がかかる（既定は無効＝シーンの forceLimit を保つ）。
 /// </summary>
 public class Tb20eLeverController : MonoBehaviour
 {
+    /// <summary>
+    /// レバー操作量 [%] に対する停止時トルク上限倍率の折れ線点。
+    /// TB20e 実機の油圧仕様（Takeuchi TB20e Brochure 2023/2026: Load Sensing System +
+    /// Electrohydraulic Joysticks + 2電動モータ駆動固定容量ギアポンプ P1 50.7 L/min・20.6 MPa,
+    /// P2 10.0 L/min・19.6 MPa）に基づく。ロードセンシング系では停止時（流量0）の圧力が
+    /// 小さめのレバーでも立ち上がる一方、微操作域（0〜30%）のブリード・比例制御により
+    /// 自重保持を超えつつ急激な浮き上がりを抑え、50% 付近でリリーフ近くへ到達する曲線を表現できる。
+    /// なおブーム最大トルクは TB216（内径 60 mm、TB20e 本機値は非公開）代用と Unity ピン幾何
+    /// （最大モーメントアーム 0.261 m）の積で約 15.2 kN·m となり、現行推定 17.2 kN·m と約11%差で整合する。
+    /// </summary>
+    [Serializable]
+    public struct ForceLimitCurvePoint
+    {
+        [Range(0.0f, 100.0f)]
+        [Tooltip("レバー入力の絶対値 [%]。昇順に並べる。")]
+        public float leverPercent;
+
+        [Range(0.0f, 1.0f)]
+        [Tooltip("停止時トルク上限の倍率（基準 xDrive.forceLimit に対する 0〜1）。")]
+        public float forceLimitScale;
+    }
+
     [Serializable]
     public sealed class LeverAxis
     {
@@ -56,6 +80,20 @@ public class Tb20eLeverController : MonoBehaviour
 
         [Tooltip("操作中に、外力で指令と逆向きへ押し戻されるのを中立保持と同じ強さで止める（油圧の逆流防止の近似）。")]
         public bool backflowBlockEnabled = true;
+
+        [Tooltip("true のとき、操作中（中立以外）に停止時へ出せる力の上限（xDrive.forceLimit）をレバー量の曲線で制限する。既定 false は従来動作。")]
+        public bool leverForceLimitEnabled = false;
+
+        [Tooltip("レバー量 [%]（絶対値）に対する xDrive.forceLimit 倍率（0〜1）の折れ線表。leverPercent 昇順で指定する。")]
+        public ForceLimitCurvePoint[] leverForceLimitCurve = Array.Empty<ForceLimitCurvePoint>();
+
+        // 起動後の初回物理更新で読み取った、シーン本来の xDrive.forceLimit [N·m]。
+        // 中立保持へ戻した時に上限を元の値へ復元するために保持する（Start 後に他スクリプトが書き換えた値も拾う）。
+        [NonSerialized]
+        internal bool hasBaseForceLimit;
+
+        [NonSerialized]
+        internal float baseForceLimit;
 
         [NonSerialized]
         internal bool isHolding;
@@ -296,6 +334,14 @@ public class Tb20eLeverController : MonoBehaviour
             return;
         }
 
+        ArticulationBody body = axis.targetArticulationBody;
+        // Start() 後の初回物理更新で基準 forceLimit を取得する（テスト用の Start() 上書きを消さないため）。
+        if (axis.leverForceLimitEnabled && !axis.hasBaseForceLimit && FiniteNonnegative(body.xDrive.forceLimit))
+        {
+            axis.baseForceLimit = body.xDrive.forceLimit;
+            axis.hasBaseForceLimit = true;
+        }
+
         if (Mathf.Abs(axis.latestLeverInput) <= axis.deadbandPercent)
         {
             // Closing the valve cancels pending flow; do not replay delayed motion.
@@ -309,7 +355,6 @@ public class Tb20eLeverController : MonoBehaviour
             axis.responseTimeSeconds, axis.fullLeverTargetSpeedDegPerSecond,
             axis.negativeSpeedRatio);
         velocity *= axis.positiveDirectionSign < 0 ? -1 : 1;
-        ArticulationBody body = axis.targetArticulationBody;
         ArticulationDrive drive = body.xDrive;
         // Limits act on the actual position; there is no accumulated target to unwind.
         if (body.twistLock == ArticulationDofLock.LimitedMotion && body.dofCount == 1)
@@ -318,7 +363,14 @@ public class Tb20eLeverController : MonoBehaviour
             if ((position >= drive.upperLimit && velocity > 0)
                 || (position <= drive.lowerLimit && velocity < 0)) velocity = 0;
         }
-        SetVelocity(axis, velocity);
+        // 操作中の速度駆動と逆流防止ばねの両方に同じ上限をかけるため、xDrive.forceLimit をレバー量から算出する。
+        // 実行中に無効へ戻された場合は、保持している基準値へ復元する。
+        float? forceLimitOverride = axis.hasBaseForceLimit
+            ? (axis.leverForceLimitEnabled
+                ? axis.baseForceLimit * EvaluateForceLimitScale(axis.leverForceLimitCurve, Mathf.Abs(axis.latestLeverInput))
+                : axis.baseForceLimit)
+            : (float?)null;
+        SetVelocity(axis, velocity, forceLimitOverride);
     }
 
     private static bool FiniteNonnegative(float value)
@@ -326,15 +378,58 @@ public class Tb20eLeverController : MonoBehaviour
         return !float.IsNaN(value) && !float.IsInfinity(value) && value >= 0;
     }
 
+    /// <summary>
+    /// レバー入力の絶対値 [%] に対応する停止時トルク上限倍率（0〜1）を折れ線表から求める。
+    /// 表が空または有効な点が無い場合は安全側として 1.0（基準 forceLimit そのまま）を返す。
+    /// </summary>
+    public static float EvaluateForceLimitScale(ForceLimitCurvePoint[] curve, float absLeverPercent)
+    {
+        if (curve == null || curve.Length == 0) return 1.0f;
+        float lever = float.IsNaN(absLeverPercent) || float.IsInfinity(absLeverPercent)
+            ? 0.0f : Mathf.Clamp(absLeverPercent, 0.0f, 100.0f);
+
+        float prevX = 0.0f;
+        float prevY = 1.0f;
+        bool hasPrev = false;
+        for (int i = 0; i < curve.Length; i++)
+        {
+            float x = curve[i].leverPercent;
+            float y = curve[i].forceLimitScale;
+            if (!FiniteNonnegative(x) || !FiniteNonnegative(y)) continue;
+            x = Mathf.Clamp(x, 0.0f, 100.0f);
+            y = Mathf.Clamp01(y);
+
+            if (!hasPrev)
+            {
+                if (lever <= x) return y;
+                prevX = x;
+                prevY = y;
+                hasPrev = true;
+                continue;
+            }
+
+            if (lever <= x)
+            {
+                float span = x - prevX;
+                if (span <= 1e-5f) return y;
+                return Mathf.Lerp(prevY, y, (lever - prevX) / span);
+            }
+            prevX = x;
+            prevY = y;
+        }
+        return hasPrev ? prevY : 1.0f;
+    }
+
     private static void SetNeutral(LeverAxis axis)
     {
         var body = axis.targetArticulationBody;
         if (body == null) return;
+        float? baseLimit = axis.hasBaseForceLimit ? axis.baseForceLimit : (float?)null;
         if (!axis.neutralHoldEnabled || body.dofCount != 1
             || !FiniteNonnegative(axis.neutralHoldStiffness)
             || axis.neutralHoldStiffness <= 0)
         {
-            SetVelocity(axis, 0);
+            SetVelocity(axis, 0, baseLimit);
             return;
         }
 
@@ -344,7 +439,7 @@ public class Tb20eLeverController : MonoBehaviour
             float position = body.jointPosition[0] * Mathf.Rad2Deg;
             if (float.IsNaN(position) || float.IsInfinity(position))
             {
-                SetVelocity(axis, 0);
+                SetVelocity(axis, 0, baseLimit);
                 return;
             }
             // 押し戻されている最中に弁を閉じた時は、押し戻される前の位置を保持目標にする。
@@ -359,14 +454,15 @@ public class Tb20eLeverController : MonoBehaviour
         drive.targetVelocity = 0;
         drive.stiffness = axis.neutralHoldStiffness;
         drive.damping = FiniteNonnegative(axis.velocityResistance) ? axis.velocityResistance : 0;
-        // Preserve the scene's finite force limit; holding may yield under overload.
+        // 中立（閉じたスプール）では、基準の finite forceLimit へ戻して油圧ロックを保つ。
+        if (baseLimit.HasValue) drive.forceLimit = baseLimit.Value;
         body.xDrive = drive;
         body.linearDamping = 0;
         body.angularDamping = 0;
         body.jointFriction = 0;
     }
 
-    private static void SetVelocity(LeverAxis axis, float velocity)
+    private static void SetVelocity(LeverAxis axis, float velocity, float? forceLimitOverride = null)
     {
         bool wasHolding = axis.isHolding;
         axis.isHolding = false;
@@ -384,7 +480,9 @@ public class Tb20eLeverController : MonoBehaviour
             drive.stiffness = axis.neutralHoldStiffness;
             drive.target = axis.blockPositionDegrees;
         }
-        // Keep the scene's finite force limit and joint limits.
+        // 曲線有効時は、速度駆動と逆流防止ばねの両方に同じレバー依存上限を適用する。
+        // 無効時はシーンの finite forceLimit をそのまま保つ。
+        if (forceLimitOverride.HasValue) drive.forceLimit = forceLimitOverride.Value;
         body.xDrive = drive;
         body.linearDamping = 0;
         body.angularDamping = 0;
