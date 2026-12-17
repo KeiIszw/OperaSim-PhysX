@@ -6,6 +6,11 @@
 //       （回帰試験の run_regression.py --soil rigid が書く）。シーン読み込み後にこの処理が読み、
 //       ファイルを消してから、シーン内のすべての SoilParticleSettings の enable を false にする。
 //       "default" と書いた時とファイルがない時は何もしない（シーンの設定どおり掘削あり）。
+//       土の硬さ（SoilParticleSettings の hardnessPreset）も同じファイルで指定できる:
+//         "soft" / "medium" / "hard"      段階（値は SoilParticleSettings の段階表）
+//         "hardness <閾値N> <係数>"        数値指定。閾値＝掘れ始める接触力 [N]、係数＝閾値を超えた力 1 N あたり毎秒削る体積 [m³/(N·s)]（0 は毎回粒 1 個分）
+//         末尾に "log" を足すと、接触力と掘削の記録を Play 終了時に <一時フォルダ>/tb20e_unity_bridge/soil_contacts.csv へ書く
+//         （例: "medium log"。診断用で、掘削の動作は変わらない）。
 // 出力: 読んだ結果を同じフォルダの soil_mode_applied に「モード 対象の数 UNIX秒」の1行で書く
 //       （試験側が、指定が本当に効いたかを確かめるため）。
 // なぜ読んだら消すか: 試験が途中で落ちてファイルが残っても、影響を次の1回の Play だけにとどめ、
@@ -40,8 +45,12 @@ public static class Tb20eSoilModeSwitch
             return;
         }
 
+        // 先頭の語がモード、残りは数値と "log"。記録の mode には指定した文字列全体を使う（試験側が効いたかを確かめるため）。
+        var words = mode.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+        bool record = Array.IndexOf(words, "log") >= 0;
+        string head = words.Length > 0 ? words[0] : "";
         int changed = 0;
-        if (mode == "rigid")
+        if (head == "rigid")
         {
             // シーン内（DontDestroyOnLoad へ移ったものを含む）のすべての地形の掘削設定を止める
             foreach (var soil in UnityEngine.Object.FindObjectsOfType<SoilParticleSettings>(true))
@@ -51,10 +60,36 @@ public static class Tb20eSoilModeSwitch
             }
             Debug.Log($"[Tb20eSoilModeSwitch] 掘削オフ（rigid）: SoilParticleSettings {changed} 個の enable を false にした");
         }
-        else if (mode != "default")
+        else if (head == "soft" || head == "medium" || head == "hard" || head == "default")
+        {
+            foreach (var soil in UnityEngine.Object.FindObjectsOfType<SoilParticleSettings>(true))
+            {
+                soil.TrySetHardnessPreset(head);
+                changed++;
+            }
+            if (head != "default") Debug.Log($"[Tb20eSoilModeSwitch] 土の硬さ {head}: SoilParticleSettings {changed} 個");
+        }
+        else if (head == "hardness" && words.Length >= 3 &&
+                 float.TryParse(words[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float thresholdN) &&
+                 float.TryParse(words[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float rate))
+        {
+            foreach (var soil in UnityEngine.Object.FindObjectsOfType<SoilParticleSettings>(true))
+            {
+                soil.SetHardnessCustom(thresholdN, rate);
+                changed++;
+            }
+            Debug.Log($"[Tb20eSoilModeSwitch] 土の硬さ 数値指定: 閾値 {thresholdN} N、係数 {rate} m³/(N·s)、SoilParticleSettings {changed} 個");
+        }
+        else if (head == "log")
+        {
+            // "log" だけの指定: 硬さは変えず、記録だけ取る（下で diagRecordContacts を立てる）
+        }
+        else
         {
             Debug.LogWarning("[Tb20eSoilModeSwitch] 不明なモード: " + mode + "（何も変えない）");
         }
+        if (record)
+            foreach (var soil in UnityEngine.Object.FindObjectsOfType<SoilParticleSettings>(true)) soil.diagRecordContacts = true;
         File.WriteAllText(AppliedPath, $"{mode} {changed} {DateTimeOffset.UtcNow.ToUnixTimeSeconds()}\n");
     }
 }

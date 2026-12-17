@@ -73,6 +73,9 @@ public class RockObjectDetector : MonoBehaviour
 /// <summary>
 /// 掘削時の地形変形パラメータの設定
 /// </summary>
+/// <summary>土の硬さの段階。Default は硬さの設定を使わず、力に依存しない従来の掘削のまま。</summary>
+public enum SoilHardnessPreset { Default, Soft, Medium, Hard, Custom }
+
 public class SoilParticleSettings : MonoBehaviour
 {
     public static SoilParticleSettings instance = null;
@@ -103,6 +106,25 @@ public class SoilParticleSettings : MonoBehaviour
 
     [Tooltip("バケット内側に粒子を出現させる際の接触点からのオフセット(m)")]
     public float bucketSpawnInset = 0.2f;
+
+    // ---- 土の硬さ（2026-12-17 追加）----
+    // 従来の掘削は、バケットが地形に触れていれば押す力に関係なく 0.01 s ごとに粒 1 個分の体積を削り粒を出す。
+    // そのため載せているだけでも掘れ続け、通過点実行の「接地中に動かす」が止まった後の待ち（0.35 s）の間に
+    // 刃先が 3〜7 cm 沈んだ。土の強さ（掘れ始める力）と掘れる速さを設定できるようにする。
+    // 既定（Default・閾値 0・係数 0）は従来の動作と完全に同じ。
+    [Header("土の硬さ（Default は力に依存しない従来の掘削）")]
+    [Tooltip("硬さの段階。Default と Custom は下の2つの数値を使い、Soft/Medium/Hard は段階表の値で置き換える")]
+    public SoilHardnessPreset hardnessPreset = SoilHardnessPreset.Default;
+
+    [Tooltip("掘れ始める力 [N]。バケットと地形の接触力（Collision.impulse / fixedDeltaTime）がこれを超えた時だけ掘る。0 以下は力を問わない")]
+    public float digThresholdN = 0.0f;
+
+    [Tooltip("接触力をならす時間 [s]（一次遅れの時定数）。接触は数 ms の力積の連なりで、載せているだけでも接触が途切れては再び当たるため、" +
+             "1 回ごとの力ではなく時間平均を掘れ始めの判定に使う。0 以下は平均しない（その物理更新の力そのまま）")]
+    public float contactForceFilterSeconds = 0.1f;
+
+    [Tooltip("掘れる速さの係数 [m³/(N·s)]。閾値を超えた力 1 N あたり毎秒削る体積。0 以下は掘る時に毎回粒 1 個分を削る（従来どおり）")]
+    public float digVolumeRate = 0.0f;
 
     [SerializeField]
     [Tooltip("地面の自然崩壊をシミュレートする際に用いる安息角の大きさ(x,y比)")]
@@ -340,26 +362,220 @@ public class SoilParticleSettings : MonoBehaviour
         rocks.Add(rock);
     }
 
+    // 段階ごとの掘れ始める力 [N] と掘れる速さの係数 [m³/(N·s)]。
+    // 根拠（2026-12-17。掘削オフ（rigid）の硬い地面での接触力を、contactForceFilterSeconds（0.1 s）でならした値で測った。
+    //       Tb20eDigSwingTest "_soilrest"・"_digswing" と、dig_02（78 ブロック・通過点版）の Unity 実行 9 回、延べ 約 12000 物理更新）:
+    //   - バケットを載せただけ（ブームのレバー 0 で接地）: 関節の保持が荷重を受け持つため接触力はほぼ 0 N。
+    //   - 接地した後にブームを下げ続けた間と止めた後: レバーが 20〜100% のどれでも同じ。ならした力は中央値 3.7 kN、
+    //     90 パーセンタイル 4.0 kN、99 パーセンタイル 4.6 kN、最大 5.3 kN（保持の剛性が下向きの目標へ押す力で、レバー量によらない）。
+    //     着地の瞬間などの衝撃は 12〜28 kN の力積として 1〜2 物理更新だけ出るが、ならすと 5 kN 以下になる。
+    //   - 記録の操作者が押しても動かなかった状況（dig_02 の 9.8〜11.0 s、ブームレバー 43〜100%）は、この約 4 kN の押し付けに当たる。
+    // 段階の意味:
+    //   Soft   : 閾値 4.0 kN（押し付けの 90 パーセンタイル）。載せているだけ・静止した押し付けでは掘れず、それより強く押した時だけ掘る。
+    //   Medium : 閾値 4.25 kN（95〜99 パーセンタイルの間）。押し付けのゆらぎではほとんど掘れず、はっきり強く押した時だけ掘る。
+    //   Hard   : 閾値 5.0 kN（記録した最大 5.3 kN にほぼ並ぶ）。この押し付けでは掘れず、rigid に近い。
+    // 係数は硬いほど小さい（硬い土ほど遅い）。従来の最大は 0.01 s ごとに粒 1 個 1.4 L ＝ 約 0.14 m³/s で、
+    // Soft は超過 1 kN で 0.05 m³/s（超過 約 3 kN で従来と同じ最大）、Medium は 0.02 m³/s、Hard は 0.01 m³/s。
+    private static readonly (float thresholdN, float rate)[] HardnessPresets =
+    {
+        (0f, 0f),        // Default（使わない。digThresholdN / digVolumeRate を使う）
+        (4000f, 5e-5f),  // Soft
+        (4250f, 2e-5f),  // Medium
+        (5000f, 1e-5f),  // Hard
+        (0f, 0f),        // Custom（使わない）
+    };
+
+    /// <summary>実際に使う掘れ始める力 [N]。Soft/Medium/Hard は段階表、それ以外は digThresholdN。</summary>
+    public float EffectiveDigThresholdN => UsesPresetTable ? HardnessPresets[(int)hardnessPreset].thresholdN : digThresholdN;
+    /// <summary>実際に使う掘れる速さの係数 [m³/(N·s)]。</summary>
+    public float EffectiveDigVolumeRate => UsesPresetTable ? HardnessPresets[(int)hardnessPreset].rate : digVolumeRate;
+    private bool UsesPresetTable => hardnessPreset == SoilHardnessPreset.Soft || hardnessPreset == SoilHardnessPreset.Medium || hardnessPreset == SoilHardnessPreset.Hard;
+    /// <summary>true の時だけ、力に応じた掘削（閾値・速さ）を使う。false は従来の掘削そのまま。</summary>
+    public bool HardnessActive => EffectiveDigThresholdN > 0f || EffectiveDigVolumeRate > 0f;
+
+    /// <summary>"soft" / "medium" / "hard" / "default" を設定する。他の文字列は false（何も変えない）。</summary>
+    public bool TrySetHardnessPreset(string name)
+    {
+        switch (name)
+        {
+            case "default": hardnessPreset = SoilHardnessPreset.Default; digThresholdN = 0f; digVolumeRate = 0f; return true;
+            case "soft": hardnessPreset = SoilHardnessPreset.Soft; return true;
+            case "medium": hardnessPreset = SoilHardnessPreset.Medium; return true;
+            case "hard": hardnessPreset = SoilHardnessPreset.Hard; return true;
+            default: return false;
+        }
+    }
+
+    /// <summary>数値で硬さを指定する（Custom）。thresholdN は掘れ始める力 [N]、rate は掘れる速さの係数 [m³/(N·s)]。</summary>
+    public void SetHardnessCustom(float thresholdN, float rate)
+    {
+        hardnessPreset = SoilHardnessPreset.Custom;
+        digThresholdN = thresholdN;
+        digVolumeRate = rate;
+    }
+
+    // 力に応じた掘削の状態。削った体積のうち、まだ粒にしていない分（粒 1 個分たまったら粒を出す）。
+    private float pendingParticleVolume = 0.0f;
+    // 同じ物理更新の中で、バケットの複数の Collider から来る接触力を足し合わせる（OnCollisionStay は Collider ごとに呼ばれる）。
+    private double contactForceStamp = double.NegativeInfinity;
+    private float contactForceSum = 0.0f;
+    // 閾値を超えた力 × 係数 × 時間 を物理更新ごとに足した、まだ地形から削っていない体積 [m³]
+    private float pendingExcessVolume = 0.0f;
+    // ならした接触力 [N] と、それを最後に更新した物理更新の時刻
+    private float filteredForce = 0.0f;
+    private double filterTime = double.NegativeInfinity;
+    // 地形を 1 回書き換える最小の体積（粒 1 個分に対する割合）。小さな量を 0.01 s ごとに書くと、書き込みのたびに
+    // 地形の当たり判定が更新されて接触が揺れるので、ある程度たまってからまとめて削る。
+    private const float MinDigChunkRatio = 0.125f;
+
+    // 診断用（試験・Editor 実行が読む）。diagRecordContacts が true の時だけ、接触ごとの記録を溜めて Play 終了時に書く。
+    [System.NonSerialized] public bool diagRecordContacts;
+    [System.NonSerialized] public int diagDigEvents, diagRocksSpawned, diagContactCalls, diagBelowThresholdCalls;
+    [System.NonSerialized] public float diagMaxContactForceN, diagRemovedVolume;
+    private readonly System.Text.StringBuilder diagContactLog = new System.Text.StringBuilder("t,kind,force_this_N,force_sum_N,contacts,removed_m3,pending_m3,x,y,z,force_filt_N\n");
+
+    /// <summary>診断の接触記録を CSV へ書く。diagRecordContacts が false の時は何もしない。</summary>
+    public void DumpDiagContacts(string path)
+    {
+        if (!diagRecordContacts) return;
+        try { System.IO.File.WriteAllText(path, diagContactLog.ToString()); }
+        catch (System.IO.IOException e) { Debug.LogWarning("[SoilParticleSettings] 接触記録を書けません: " + e.Message); }
+    }
+
+    /// <summary>
+    /// 接触力 [N]（この物理更新の分の力積 / 刻み）を、同じ物理更新の Collider 分と足し合わせて返す。
+    /// 硬さの判定と診断に使うだけで、従来の掘削の判断には使わない。
+    /// </summary>
+    private float AccumulateContactForce(Collision other, double now, out float forceThis)
+    {
+        forceThis = other.impulse.magnitude / Time.fixedDeltaTime;
+        if (now != contactForceStamp)
+        {
+            // 前の物理更新の接触力が確定したので、ならした力を更新し、閾値を超えた分を「力 × 係数 × 刻み」として
+            // 削る体積に足す。接触が途切れていた間（呼び出しがない物理更新）は力 0 としてならす。
+            if (contactForceStamp > double.NegativeInfinity)
+            {
+                float dt = Time.fixedDeltaTime;
+                float tau = contactForceFilterSeconds;
+                if (tau > 0f)
+                {
+                    float decay = Mathf.Exp(-(float)(contactForceStamp - filterTime) / tau);
+                    filteredForce = filteredForce * decay + (1f - Mathf.Exp(-dt / tau)) * contactForceSum;
+                }
+                else
+                {
+                    filteredForce = contactForceSum;
+                }
+                filterTime = contactForceStamp;
+                float rate = EffectiveDigVolumeRate;
+                if (rate > 0f)
+                {
+                    // 接触が 0.1 s 以上途切れていたら、古い分は捨てる（離れている間に溜まった分で触れ直した瞬間に削らない）。
+                    if (now - contactForceStamp > 0.1) pendingExcessVolume = 0f;
+                    else pendingExcessVolume += rate * Mathf.Max(filteredForce - EffectiveDigThresholdN, 0f) * dt;
+                }
+            }
+            contactForceStamp = now;
+            contactForceSum = 0f;
+        }
+        contactForceSum += forceThis;
+        diagContactCalls++;
+        diagMaxContactForceN = Mathf.Max(diagMaxContactForceN, contactForceSum);
+        // kind=c: 接触の通知 1 回（物理更新ごと・Collider ごと）。掘削した時は掘削側で kind=d の行を足す。
+        if (diagRecordContacts)
+            diagContactLog.AppendLine(string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:F4},c,{1:F2},{2:F2},{3},0,{4:F6},0,0,0,{5:F2}",
+                now, forceThis, contactForceSum, other.contactCount, pendingParticleVolume, FilteredForceNow(now)));
+        return contactForceSum;
+    }
+
+    /// <summary>掘れ始めの判定に使う、ならした接触力 [N]（最後に確定した物理更新の値を、今の時刻まで力 0 として減衰させたもの）。</summary>
+    private float FilteredForceNow(double now)
+    {
+        if (contactForceFilterSeconds <= 0f) return contactForceSum;
+        return filteredForce * Mathf.Exp(-(float)(now - filterTime) / contactForceFilterSeconds);
+    }
+
     public void OnBucketCollision(Collision other, Vector3 bucketPosition)
     {
         if (!enable)
+        {
+            // 掘削オフ（rigid）でも、診断の記録だけは接触力を取る（硬い地面に載せた時の力を測るため）。掘削はしない。
+            if (diagRecordContacts && other.gameObject.name == terrainObjectName)
+                AccumulateContactForce(other, Time.timeAsDouble, out _);
             return;
+        }
 
         if (other.gameObject.name != terrainObjectName)
             return;
 
         var now = Time.timeAsDouble;
+
+        float forceThis = 0f;
+        if (diagRecordContacts || HardnessActive)
+            AccumulateContactForce(other, now, out forceThis);
+
         if (now - last_created_time > 0.01)
         {
             if (other.contactCount == 0)
                 return;
             var contact = other.GetContact(0);
             var terrainPoint = contact.point;
+
+            // 力に応じた掘削（硬い土）。閾値以下の接触では何も削らず、粒も出さない。
+            if (HardnessActive)
+            {
+                float threshold = EffectiveDigThresholdN;
+                float rate = EffectiveDigVolumeRate;
+                float removed = 0f;
+                if (rate > 0f)
+                {
+                    // 速さ係数あり: 閾値を超えた力で溜まった体積を、ある程度たまったら 1 回に最大で粒 1 個分まで削る。
+                    if (pendingExcessVolume >= particle_volume * MinDigChunkRatio)
+                    {
+                        removed = Mathf.Min(particle_volume, pendingExcessVolume);
+                        pendingExcessVolume -= removed;
+                    }
+                }
+                else if (FilteredForceNow(now) > threshold)
+                {
+                    // 係数 0: 閾値を超えている間は、従来と同じく毎回粒 1 個分を削る（閾値だけの指定）。
+                    removed = particle_volume;
+                }
+                if (FilteredForceNow(now) <= threshold)
+                    diagBelowThresholdCalls++;
+                if (removed <= 0f)
+                    return;
+                DiagLogModify("dig", terrainPoint);
+                ModifyTerrain(terrainPoint, -removed);
+                diagDigEvents++;
+                diagRemovedVolume += removed;
+                // 削った体積は粒の数で辻褄を合わせる: 粒 1 個分たまるごとに粒を 1 個出す（体積の保存）。
+                pendingParticleVolume += removed;
+                if (diagRecordContacts)
+                    diagContactLog.AppendLine(string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:F4},d,{1:F2},{2:F2},{3},{4:F6},{5:F6},{6:F3},{7:F3},{8:F3},{9:F2}",
+                        now, forceThis, contactForceSum, other.contactCount, removed, pendingParticleVolume, terrainPoint.x, terrainPoint.y, terrainPoint.z, FilteredForceNow(now)));
+                if (pendingParticleVolume >= particle_volume)
+                {
+                    pendingParticleVolume -= particle_volume;
+                    CreateRock(GetBucketInteriorSpawnPoint(terrainPoint, bucketPosition, contact.normal));
+                    diagRocksSpawned++;
+                }
+                last_created_time = now;
+                return;
+            }
+
+            // 従来の掘削（硬さの設定なし）: 触れていれば最短 0.01 s ごとに粒 1 個分を削り、粒を 1 個出す。
             var rockSpawnPoint = GetBucketInteriorSpawnPoint(terrainPoint, bucketPosition, contact.normal);
             DiagLogModify("dig", terrainPoint);
             ModifyTerrain(terrainPoint, -particle_volume);
             CreateRock(rockSpawnPoint);
             last_created_time = now;
+            diagDigEvents++;
+            diagRocksSpawned++;
+            diagRemovedVolume += particle_volume;
+            if (diagRecordContacts)
+                diagContactLog.AppendLine(string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:F4},d,{1:F2},{2:F2},{3},{4:F6},0,{5:F3},{6:F3},{7:F3},{8:F2}",
+                    now, forceThis, contactForceSum, other.contactCount, particle_volume, terrainPoint.x, terrainPoint.y, terrainPoint.z, FilteredForceNow(now)));
         }
     }
 
@@ -671,6 +887,7 @@ public class SoilParticleSettings : MonoBehaviour
 
     void OnApplicationQuit()
     {
+        DumpDiagContacts(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "tb20e_unity_bridge", "soil_contacts.csv"));
         if (heightmapRT0 != null) heightmapRT0.Release();
         if (heightmapRT1 != null) heightmapRT1.Release();
         if (sedimentRT != null) sedimentRT.Release();
