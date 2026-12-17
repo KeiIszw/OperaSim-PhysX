@@ -120,7 +120,7 @@ public class Tb20eDigSwingTest : MonoBehaviour
     Terrain terrain;
     // 左右の履帯の当たり判定（地形の高さを履帯の下で測るため）。履帯がないシーンでは空。
     Collider[] leftTrack = new Collider[0], rightTrack = new Collider[0];
-    ArticulationBody swingBody, bucketBody;
+    ArticulationBody swingBody, bucketBody, boomBody;
     float startTime, groundY, swingStartDeg, chassisYawStartDeg;
     float swingLeverPercent = 100f;
     int cyclesRemaining = 1;
@@ -131,6 +131,7 @@ public class Tb20eDigSwingTest : MonoBehaviour
     bool restContact;
     float restPressSeconds;
     float restLever = BoomDownLever;
+    float maxBoomDriveRest, lastBoomDriveRest, maxTiltRest, maxPitchRest;
     float boomUpSeconds = BoomUpSeconds, bucketCurlLever = BucketCurlLever, curlSeconds = CurlSeconds;
     bool dropSoil, noDeposit, freezeTerrain, freezeLastOnly, freezePeriodicOnly, blockDig, blockDeposit;
     int prevModifyCount, prevPeriodicSyncCount;
@@ -164,6 +165,7 @@ public class Tb20eDigSwingTest : MonoBehaviour
         tip = FindDeep(controller.transform, "Tip");
         swingBody = controller.swing.targetArticulationBody;
         bucketBody = controller.bucket.targetArticulationBody;
+        boomBody = controller.boom.targetArticulationBody;
         terrain = Terrain.activeTerrain;
         var crawler = controller.GetComponent<Tb20eCrawlerTracks>();
         if (crawler != null) { leftTrack = crawler.leftTrack; rightTrack = crawler.rightTrack; }
@@ -284,6 +286,14 @@ public class Tb20eDigSwingTest : MonoBehaviour
         float swingDeg = SwingFromStartDeg();
         float swingVel = swingBody.jointVelocity[0] * Mathf.Rad2Deg;
         float yawRate = -chassis.angularVelocity.y * Mathf.Rad2Deg;
+        if (soilRest && phase == "press")
+        {
+            float bDrive = boomBody != null && boomBody.driveForce.dofCount > 0 ? Mathf.Abs(boomBody.driveForce[0]) : 0f;
+            maxBoomDriveRest = Mathf.Max(maxBoomDriveRest, bDrive);
+            lastBoomDriveRest = bDrive;
+            maxTiltRest = Mathf.Max(maxTiltRest, probe.TiltFromStartDeg());
+            maxPitchRest = Mathf.Max(maxPitchRest, Mathf.Abs(pitch));
+        }
         if (phase == "swing" || phase == "hold")
         {
             float accel = Mathf.Abs(swingVel - prevSwingVel) / Time.fixedDeltaTime;
@@ -600,6 +610,8 @@ public class Tb20eDigSwingTest : MonoBehaviour
             summary.AppendLine($"soil hardness={soilSettings.hardnessPreset} threshold_N={F(soilSettings.EffectiveDigThresholdN)} rate_m3_per_Ns={soilSettings.EffectiveDigVolumeRate.ToString("G4", CultureInfo.InvariantCulture)} " +
                                $"dig_events={soilSettings.diagDigEvents} rocks_spawned={soilSettings.diagRocksSpawned} removed_m3={F(soilSettings.diagRemovedVolume)} " +
                                $"contact_calls={soilSettings.diagContactCalls} max_contact_force_N={F(soilSettings.diagMaxContactForceN)} below_threshold_calls={soilSettings.diagBelowThresholdCalls}");
+        if (soilRest)
+            summary.AppendLine($"rest_press_boom_drive_max_Nm={F(maxBoomDriveRest)} rest_press_boom_drive_last_Nm={F(lastBoomDriveRest)} rest_press_tilt_max_deg={F(maxTiltRest)} rest_press_pitch_max_deg={F(maxPitchRest)}");
         summary.AppendLine($"roll_at_swing_start_deg={F(rollAtSwingStart)} roll_max_dev_swing_deg={F(maxRollDevSwing)} " +
                            $"roll_max_dev_hold_deg={F(maxRollDevHold)} roll_final_deg={F(finalRoll)} roll_settle_s={F(settle)} " +
                            $"pitch_max_dev_swing_deg={F(maxPitchDevSwing)} pitch_max_dev_hold_deg={F(maxPitchDevHold)}");

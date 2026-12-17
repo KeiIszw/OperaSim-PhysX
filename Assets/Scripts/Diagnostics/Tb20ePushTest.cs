@@ -59,6 +59,7 @@ public class Tb20ePushTest : MonoBehaviour
     GameObject box;
     StringBuilder csv;
     float maxTiltDeg, maxFrontLift, maxBoomDrive;
+    float boomDownLever = BoomDownLever;
     bool reachDone, armSignChecked, foldedStart;
     float reachEndTime, reachAtStart = -1, armSign = 1;
 
@@ -99,6 +100,10 @@ public class Tb20ePushTest : MonoBehaviour
         rearWheel = FindDeep(controller.transform, "left_rear_wheel_link");
         // ラベルに "_folded" を含む時は、アームを伸ばさず折りたたんだままブームを下げる。
         if (label.Contains("_folded")) foldedStart = true;
+        // ラベルに "_lever<%>" がある時は、そのレバー量でブームを押し付ける（既定は全開 -100）。
+        var lm = System.Text.RegularExpressions.Regex.Match(label, @"_lever(-?\d+(?:\.\d+)?)");
+        if (lm.Success && float.TryParse(lm.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float lv))
+            boomDownLever = -Mathf.Abs(lv);
         chassisStartRotation = chassis.rotation;
         frontWheelStartY = frontWheel.position.y;
         rearWheelStartY = rearWheel.position.y;
@@ -120,7 +125,7 @@ public class Tb20ePushTest : MonoBehaviour
         {
             if (!reachDone) { reachDone = true; reachEndTime = t; SetLever(controller.arm, 0); }
             float tp = t - reachEndTime;
-            if (tp < PushSeconds) { phase = "push"; lever = BoomDownLever; PlaceBoxOnce(); }
+            if (tp < PushSeconds) { phase = "push"; lever = boomDownLever; PlaceBoxOnce(); }
             else if (tp < PushSeconds + ReleaseSeconds) { phase = "release"; lever = 0; }
             else { Finish(); return; }
         }
