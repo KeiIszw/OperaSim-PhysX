@@ -12039,6 +12039,22 @@ MonoBehaviour:
     neutralHoldEnabled: 1
     neutralHoldStiffness: 1000000
     backflowBlockEnabled: 1
+    leverForceLimitEnabled: 1
+    leverForceLimitCurve:
+    - leverPercent: 0
+      forceLimitScale: 0.22
+    - leverPercent: 10
+      forceLimitScale: 0.26
+    - leverPercent: 20
+      forceLimitScale: 0.3
+    - leverPercent: 35
+      forceLimitScale: 0.62
+    - leverPercent: 50
+      forceLimitScale: 0.85
+    - leverPercent: 75
+      forceLimitScale: 0.96
+    - leverPercent: 100
+      forceLimitScale: 1
   arm:
     topicName: /TB20e_0/manipulated_arm_lever
     targetArticulationBody: {fileID: 1994538416}
@@ -12052,6 +12068,22 @@ MonoBehaviour:
     neutralHoldEnabled: 1
     neutralHoldStiffness: 1000000
     backflowBlockEnabled: 1
+    leverForceLimitEnabled: 1
+    leverForceLimitCurve:
+    - leverPercent: 0
+      forceLimitScale: 0.22
+    - leverPercent: 10
+      forceLimitScale: 0.26
+    - leverPercent: 20
+      forceLimitScale: 0.3
+    - leverPercent: 35
+      forceLimitScale: 0.62
+    - leverPercent: 50
+      forceLimitScale: 0.85
+    - leverPercent: 75
+      forceLimitScale: 0.96
+    - leverPercent: 100
+      forceLimitScale: 1
   bucket:
     topicName: /TB20e_0/manipulated_bucket_lever
     targetArticulationBody: {fileID: 1299540273}
@@ -12065,6 +12097,22 @@ MonoBehaviour:
     neutralHoldEnabled: 1
     neutralHoldStiffness: 1000000
     backflowBlockEnabled: 1
+    leverForceLimitEnabled: 1
+    leverForceLimitCurve:
+    - leverPercent: 0
+      forceLimitScale: 0.22
+    - leverPercent: 10
+      forceLimitScale: 0.26
+    - leverPercent: 20
+      forceLimitScale: 0.3
+    - leverPercent: 35
+      forceLimitScale: 0.62
+    - leverPercent: 50
+      forceLimitScale: 0.85
+    - leverPercent: 75
+      forceLimitScale: 0.96
+    - leverPercent: 100
+      forceLimitScale: 1
   swing:
     topicName: /TB20e_0/manipulated_swing_lever
     targetArticulationBody: {fileID: 1801097604}
@@ -12078,6 +12126,22 @@ MonoBehaviour:
     neutralHoldEnabled: 1
     neutralHoldStiffness: 1000000
     backflowBlockEnabled: 1
+    leverForceLimitEnabled: 1
+    leverForceLimitCurve:
+    - leverPercent: 0
+      forceLimitScale: 0.22
+    - leverPercent: 10
+      forceLimitScale: 0.26
+    - leverPercent: 20
+      forceLimitScale: 0.3
+    - leverPercent: 35
+      forceLimitScale: 0.62
+    - leverPercent: 50
+      forceLimitScale: 0.85
+    - leverPercent: 75
+      forceLimitScale: 0.96
+    - leverPercent: 100
+      forceLimitScale: 1
   commandTimeoutSeconds: 0.2
 --- !u!114 &2140536180
 MonoBehaviour:
