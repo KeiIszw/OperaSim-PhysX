@@ -54,6 +54,10 @@ public static class Tb20ePhysicsCalibration
     const float UpperComBehindSwingAxis = 0.20f;
     const float UpperComAboveGround = 0.75f;
 
+    // 当たり判定のないリンクへ明示する慣性モーメントの最小主軸値 [kg·m²]。
+    // 薄い部品で特定の軸の慣性が極端に小さくなると、ArticulationBody のソルバが不安定になるのを防ぐ。
+    const float MinPrincipalInertia = 0.02f;
+
     // ---- 3. 押す力 ----
     // Unity の速度駆動は「トルク = velocityResistance × (目標角速度 − 実角速度)[rad/s]」を forceLimit で切る。
     // 油圧は流量で速度が決まり、圧力がリリーフに達すると止まるので、全速の 10% 遅れたところで
@@ -143,6 +147,19 @@ public static class Tb20ePhysicsCalibration
         }
         report.AppendLine($"total mass = {total} kg（運転質量 1930 kg）");
 
+        // 2b. 当たり判定がないリンクの重心・慣性・重力（2026-12-18）
+        // swing_link(35 kg) と bucket_closed_links(10 kg) は RevoluteJoint かつ Collider なしで
+        // automaticCenterOfMass/Inertia=true のため、Play 中に inertia=(0,0,0), worldCenterOfMass=(0,0,0) となり
+        // 45 kg 分の重力が接地反力から抜けていた。また bucket_cylinder_link(10 kg)・bucket_rod_link(5 kg) も
+        // Collider なし・useGravity=false のため 15 kg 分が抜けていた（計 60 kg 欠落で静止反力が 1,870 kg 相当）。
+        // 各リンク配下のアクティブな見た目メッシュの軸平行境界箱（AABB）を体積重みで合成し、
+        // 形状中心の重心と直方体近似＋平行軸の定理による慣性テンソルを明示して useGravity=true にする。
+        foreach (var linkName in new[] {"swing_link", "bucket_closed_links", "bucket_cylinder_link", "bucket_rod_link"})
+        {
+            var body = FindDeep(root, linkName)?.GetComponent<ArticulationBody>();
+            if (body != null) ApplyMeshDerivedMassProperties(body, report);
+        }
+
         // 3. 上部旋回体の重心（ブームの向きを前として、旋回中心の後ろ・低い位置）
         var upper = controller.swing.targetArticulationBody;
         var boom = controller.boom.targetArticulationBody;
@@ -172,10 +189,14 @@ public static class Tb20ePhysicsCalibration
         SetAxis(controller.boom, boomTorque, report, "boom");
         SetAxis(controller.arm, armTorque, report, "arm");
         SetAxis(controller.bucket, bucketTorque, report, "bucket");
-        // 旋回: 速度を仕様値にしてから、最大トルクと速度係数を同じ式で決める（係数は全速に依存するため順序が大事）
-        report.AppendLine($"swing: fullLeverTargetSpeedDegPerSecond {controller.swing.fullLeverTargetSpeedDegPerSecond} -> {SwingSpeedRpm * 6f}");
-        controller.swing.fullLeverTargetSpeedDegPerSecond = SwingSpeedRpm * 6f;
-        SetAxis(controller.swing, SwingMaxTorque, report, "swing");
+        // 旋回: SimpleScene は 2026-12-16（ba5c406）に全開速度を手動で 20 deg/s に戻しているため、
+        // 既存の速度・速度係数は上書きせず forceLimit（最大トルク 2,600 N·m）のみ仕様値へ揃える。
+        var swingBody = controller.swing.targetArticulationBody;
+        Undo.RecordObject(swingBody, "TB20e swing forceLimit");
+        var swingDrive = swingBody.xDrive;
+        report.AppendLine($"swing: keep fullSpeed={controller.swing.fullLeverTargetSpeedDegPerSecond} deg/s, forceLimit {swingDrive.forceLimit} -> {SwingMaxTorque:0} N·m");
+        swingDrive.forceLimit = SwingMaxTorque;
+        swingBody.xDrive = swingDrive;
         EditorUtility.SetDirty(controller);
 
         // 5. ブレードの保持剛性: 質量を 70 kg へ増やした分、自重で下がって地面に当たらないよう保持を強める
@@ -191,6 +212,84 @@ public static class Tb20ePhysicsCalibration
             blade.xDrive = drive;
             EditorUtility.SetDirty(blade);
         }
+    }
+
+    /// <summary>
+    /// 当たり判定のない ArticulationBody に、配下の見た目メッシュ（次の子 ArticulationBody より上）の
+    /// 形状から求めた重心・慣性テンソルを明示し、重力（useGravity=true）を有効にする。
+    /// bucket_rod_link の PrismaticJoint（剛性 0・減衰 0、見た目は PositionConstraint 駆動）は、
+    /// 重力で物理ジョイント側だけが端まで滑り落ちないよう X 並進を固定（LockedMotion）する。
+    /// </summary>
+    static void ApplyMeshDerivedMassProperties(ArticulationBody body, StringBuilder report)
+    {
+        var boxes = new List<(Vector3 center, Vector3 size, float volume)>();
+        foreach (var mf in body.GetComponentsInChildren<MeshFilter>(true))
+        {
+            if (mf.sharedMesh == null || !mf.gameObject.activeInHierarchy) continue;
+            var owner = mf.GetComponentInParent<ArticulationBody>();
+            if (owner != null && owner != body) continue;
+            Vector3 mn = Vector3.one * float.PositiveInfinity;
+            Vector3 mx = Vector3.one * float.NegativeInfinity;
+            foreach (var v in mf.sharedMesh.vertices)
+            {
+                Vector3 p = body.transform.InverseTransformPoint(mf.transform.TransformPoint(v));
+                mn = Vector3.Min(mn, p);
+                mx = Vector3.Max(mx, p);
+            }
+            Vector3 size = mx - mn;
+            float vol = Mathf.Max(size.x, 1e-4f) * Mathf.Max(size.y, 1e-4f) * Mathf.Max(size.z, 1e-4f);
+            boxes.Add((0.5f * (mn + mx), size, vol));
+        }
+        if (boxes.Count == 0)
+        {
+            report.AppendLine($"{body.name}: アクティブメッシュなし（スキップ）");
+            return;
+        }
+        float totalVol = 0f;
+        Vector3 com = Vector3.zero;
+        foreach (var b in boxes) { totalVol += b.volume; com += b.center * b.volume; }
+        com /= totalVol;
+
+        // 各直方体の重心周り慣性 (1/12 m_i (s_y^2+s_z^2), ...) に平行軸の定理 m_i (dy^2+dz^2) を加えて対角成分を求める
+        Vector3 inertia = Vector3.zero;
+        foreach (var b in boxes)
+        {
+            float mi = body.mass * (b.volume / totalVol);
+            Vector3 d = b.center - com;
+            inertia.x += mi * ((b.size.y * b.size.y + b.size.z * b.size.z) / 12f + d.y * d.y + d.z * d.z);
+            inertia.y += mi * ((b.size.x * b.size.x + b.size.z * b.size.z) / 12f + d.x * d.x + d.z * d.z);
+            inertia.z += mi * ((b.size.x * b.size.x + b.size.y * b.size.y) / 12f + d.x * d.x + d.y * d.y);
+        }
+        inertia.x = Mathf.Max(inertia.x, MinPrincipalInertia);
+        inertia.y = Mathf.Max(inertia.y, MinPrincipalInertia);
+        inertia.z = Mathf.Max(inertia.z, MinPrincipalInertia);
+
+        // swing_link と bucket_closed_links は元シーンで ArticulationBody.enabled=false (m_Enabled=0) になっていたため、
+        // PhysX のリンク（m_Link）が生成されず worldCenterOfMass=(0,0,0) かつ質量 45 kg が接地反力から欠落していた。
+        // また Editor バッチモードで m_Link が未生成の状態ではプロパティ setter が UpdateMassDistribution() で
+        // NULL 参照クラッシュするため、SerializedObject 経由で m_Enabled=true と質量特性を直接設定する。
+        // bucket_closed_links（補助リンク）と bucket_rod_link（見た目は PositionConstraint 駆動）は
+        // 物理ジョイントが自重で勝手に折れ・滑り落ちないよう FixedJoint（アンカー原点一致）として質量のみ載せる。
+        var so = new SerializedObject(body);
+        so.FindProperty("m_Enabled").boolValue = true;
+        so.FindProperty("m_ImplicitCom").boolValue = false;
+        so.FindProperty("m_CenterOfMass").vector3Value = com;
+        so.FindProperty("m_ImplicitTensor").boolValue = false;
+        so.FindProperty("m_InertiaTensor").vector3Value = inertia;
+        so.FindProperty("m_InertiaRotation").quaternionValue = Quaternion.identity;
+        so.FindProperty("m_UseGravity").boolValue = true;
+        if (body.name == "bucket_closed_links" || body.name == "bucket_rod_link")
+        {
+            so.FindProperty("m_ArticulationJointType").intValue = (int)ArticulationJointType.FixedJoint;
+            so.FindProperty("m_AnchorPosition").vector3Value = Vector3.zero;
+            so.FindProperty("m_AnchorRotation").quaternionValue = Quaternion.identity;
+            so.FindProperty("m_MatchAnchors").boolValue = true;
+            so.FindProperty("m_ParentAnchorPosition").vector3Value = body.transform.localPosition;
+            so.FindProperty("m_ParentAnchorRotation").quaternionValue = body.transform.localRotation;
+        }
+        so.ApplyModifiedPropertiesWithoutUndo();
+        EditorUtility.SetDirty(body);
+        report.AppendLine($"{body.name}: enabled=true mass={body.mass} com={com:F4} inertia={inertia:F4} useGravity=true (from {boxes.Count} meshes)");
     }
 
     /// <summary>1軸の最大トルク（forceLimit）と、そこへ全速の SpeedDroopAtMaxTorque 遅れで達する速度係数を設定する。</summary>

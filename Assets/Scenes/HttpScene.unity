@@ -3927,12 +3927,12 @@ ArticulationBody:
   m_Enabled: 1
   serializedVersion: 5
   m_Mass: 5
-  m_ParentAnchorPosition: {x: -0.24520053, y: -0.8249, z: 0.0011690045}
-  m_ParentAnchorRotation: {x: 0.6993399, y: -0.10451709, z: -0.10451709, w: 0.6993399}
-  m_AnchorPosition: {x: -0.0000002190533, y: -0.00000002681813, z: -0.019830838}
-  m_AnchorRotation: {x: 0.69933987, y: -0.10451707, z: -0.10451707, w: 0.69933987}
+  m_ParentAnchorPosition: {x: -0.2452, y: -0.8249, z: 0.021}
+  m_ParentAnchorRotation: {x: 0, y: 0, z: 0, w: 1}
+  m_AnchorPosition: {x: 0, y: 0, z: 0}
+  m_AnchorRotation: {x: 0, y: 0, z: 0, w: 1}
   m_MatchAnchors: 1
-  m_ArticulationJointType: 1
+  m_ArticulationJointType: 0
   m_LinearX: 1
   m_LinearY: 0
   m_LinearZ: 0
@@ -3969,8 +3969,8 @@ ArticulationBody:
   m_LinearDamping: 0.05
   m_AngularDamping: 0.05
   m_JointFriction: 0.05
-  m_CenterOfMass: {x: 0, y: 0, z: 0}
-  m_InertiaTensor: {x: 1, y: 1, z: 1}
+  m_CenterOfMass: {x: 0.061049826, y: 0.23836432, z: -0.019918866}
+  m_InertiaTensor: {x: 0.11899918, y: 0.021431103, z: 0.13834387}
   m_InertiaRotation: {x: 0, y: 0, z: 0, w: 1}
   m_IncludeLayers:
     serializedVersion: 2
@@ -3978,10 +3978,10 @@ ArticulationBody:
   m_ExcludeLayers:
     serializedVersion: 2
     m_Bits: 0
-  m_ImplicitCom: 1
-  m_ImplicitTensor: 1
+  m_ImplicitCom: 0
+  m_ImplicitTensor: 0
   m_Immovable: 0
-  m_UseGravity: 0
+  m_UseGravity: 1
   m_CollisionDetectionMode: 0
 --- !u!1 &679505676
 GameObject:
@@ -4088,15 +4088,15 @@ ArticulationBody:
   m_PrefabInstance: {fileID: 0}
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 679505676}
-  m_Enabled: 0
+  m_Enabled: 1
   serializedVersion: 5
   m_Mass: 10
-  m_ParentAnchorPosition: {x: -0.28942317, y: -1.1694351, z: 0.016051799}
-  m_ParentAnchorRotation: {x: 0, y: 0.7071068, z: 0, w: 0.7071068}
-  m_AnchorPosition: {x: -0.28942293, y: -1.1694351, z: 0.01605166}
-  m_AnchorRotation: {x: 0, y: 0.70710677, z: 0, w: 0.70710677}
+  m_ParentAnchorPosition: {x: -0.28640026, y: -1.1681, z: 0.014999896}
+  m_ParentAnchorRotation: {x: 0, y: 0, z: 0, w: 1.0000001}
+  m_AnchorPosition: {x: 0, y: 0, z: 0}
+  m_AnchorRotation: {x: 0, y: 0, z: 0, w: 1}
   m_MatchAnchors: 1
-  m_ArticulationJointType: 2
+  m_ArticulationJointType: 0
   m_LinearX: 2
   m_LinearY: 2
   m_LinearZ: 2
@@ -4133,8 +4133,8 @@ ArticulationBody:
   m_LinearDamping: 0.05
   m_AngularDamping: 0.05
   m_JointFriction: 0.05
-  m_CenterOfMass: {x: 0, y: 0, z: 0}
-  m_InertiaTensor: {x: 1, y: 1, z: 1}
+  m_CenterOfMass: {x: -0.13771825, y: -0.115089566, z: 0.0068481774}
+  m_InertiaTensor: {x: 0.086793154, y: 0.06713593, z: 0.110094175}
   m_InertiaRotation: {x: 0, y: 0, z: 0, w: 1}
   m_IncludeLayers:
     serializedVersion: 2
@@ -4142,10 +4142,10 @@ ArticulationBody:
   m_ExcludeLayers:
     serializedVersion: 2
     m_Bits: 0
-  m_ImplicitCom: 1
-  m_ImplicitTensor: 1
+  m_ImplicitCom: 0
+  m_ImplicitTensor: 0
   m_Immovable: 0
-  m_UseGravity: 0
+  m_UseGravity: 1
   m_CollisionDetectionMode: 0
 --- !u!1 &687631555
 GameObject:
@@ -4531,8 +4531,8 @@ ArticulationBody:
   m_LinearDamping: 0.05
   m_AngularDamping: 0.05
   m_JointFriction: 0.05
-  m_CenterOfMass: {x: 0, y: 0, z: 0}
-  m_InertiaTensor: {x: 1, y: 1, z: 1}
+  m_CenterOfMass: {x: -0.07205714, y: -0.23770338, z: 0.000611186}
+  m_InertiaTensor: {x: 0.24020016, y: 0.039331477, z: 0.2735144}
   m_InertiaRotation: {x: 0, y: 0, z: 0, w: 1}
   m_IncludeLayers:
     serializedVersion: 2
@@ -4540,10 +4540,10 @@ ArticulationBody:
   m_ExcludeLayers:
     serializedVersion: 2
     m_Bits: 0
-  m_ImplicitCom: 1
-  m_ImplicitTensor: 1
+  m_ImplicitCom: 0
+  m_ImplicitTensor: 0
   m_Immovable: 0
-  m_UseGravity: 0
+  m_UseGravity: 1
   m_CollisionDetectionMode: 0
 --- !u!1 &823649353
 GameObject:
@@ -7223,11 +7223,18 @@ MonoBehaviour:
   stickForce: 20
   repulseForce: 0
   bucketSpawnInset: 0.2
+  hardnessPreset: 0
+  digThresholdN: 0
+  contactForceFilterSeconds: 0.1
+  digVolumeRate: 0
   m_AngleOfRepose: {x: 30, y: 45}
   m_ReposeJitter: 0
   excludeDepositUnderBodies: 1
   depositBodyClearance: 0.3
+  ignoreCrawlerParticleCollisions: 1
   syncPeriod: 1
+  deferDepositWhileMachineMoves: 0
+  deferredDepositSettleSeconds: 3
   rockPrefab: {fileID: 1796672309}
 --- !u!114 &1392124487
 MonoBehaviour:
@@ -8341,7 +8348,7 @@ ArticulationBody:
   m_Enabled: 1
   serializedVersion: 5
   m_Mass: 95
-  m_ParentAnchorPosition: {x: -0.7616149, y: 0.1354502, z: 0.18299377}
+  m_ParentAnchorPosition: {x: -0.1946907, y: -0.1385519, z: 0.13156462}
   m_ParentAnchorRotation: {x: 0, y: 0.7071068, z: 0, w: -0.7071068}
   m_AnchorPosition: {x: 0, y: 0, z: 0}
   m_AnchorRotation: {x: 0, y: 0.70710677, z: 0, w: -0.70710677}
@@ -10897,7 +10904,7 @@ ArticulationBody:
   m_PrefabInstance: {fileID: 0}
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 1994538412}
-  m_Enabled: 0
+  m_Enabled: 1
   serializedVersion: 5
   m_Mass: 35
   m_ParentAnchorPosition: {x: -0.5669244, y: 0.27400213, z: 0.051429253}
@@ -10942,8 +10949,8 @@ ArticulationBody:
   m_LinearDamping: 0.05
   m_AngularDamping: 0.05
   m_JointFriction: 0.05
-  m_CenterOfMass: {x: 0, y: 0, z: 0}
-  m_InertiaTensor: {x: 1, y: 1, z: 1}
+  m_CenterOfMass: {x: -0.03283468, y: 0.08806861, z: 0.04297278}
+  m_InertiaTensor: {x: 3.0278838, y: 0.787809, z: 3.2012994}
   m_InertiaRotation: {x: 0, y: 0, z: 0, w: 1}
   m_IncludeLayers:
     serializedVersion: 2
@@ -10951,8 +10958,8 @@ ArticulationBody:
   m_ExcludeLayers:
     serializedVersion: 2
     m_Bits: 0
-  m_ImplicitCom: 1
-  m_ImplicitTensor: 1
+  m_ImplicitCom: 0
+  m_ImplicitTensor: 0
   m_Immovable: 0
   m_UseGravity: 1
   m_CollisionDetectionMode: 0
@@ -11188,6 +11195,8 @@ MonoBehaviour:
     neutralHoldEnabled: 1
     neutralHoldStiffness: 200000
     backflowBlockEnabled: 1
+    leverForceLimitEnabled: 0
+    leverForceLimitCurve: []
   arm:
     topicName: /manipulated_arm_lever
     targetArticulationBody: {fileID: 1994538416}
@@ -11201,6 +11210,8 @@ MonoBehaviour:
     neutralHoldEnabled: 1
     neutralHoldStiffness: 200000
     backflowBlockEnabled: 1
+    leverForceLimitEnabled: 0
+    leverForceLimitCurve: []
   bucket:
     topicName: /manipulated_bucket_lever
     targetArticulationBody: {fileID: 1299540273}
@@ -11214,6 +11225,8 @@ MonoBehaviour:
     neutralHoldEnabled: 1
     neutralHoldStiffness: 200000
     backflowBlockEnabled: 1
+    leverForceLimitEnabled: 0
+    leverForceLimitCurve: []
   swing:
     topicName: /manipulated_swing_lever
     targetArticulationBody: {fileID: 1801097604}
@@ -11227,6 +11240,8 @@ MonoBehaviour:
     neutralHoldEnabled: 1
     neutralHoldStiffness: 200000
     backflowBlockEnabled: 1
+    leverForceLimitEnabled: 0
+    leverForceLimitCurve: []
   commandTimeoutSeconds: 0.2
 --- !u!114 &2140536180
 MonoBehaviour:
