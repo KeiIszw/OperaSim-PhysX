@@ -52,20 +52,29 @@ public class RockObjectDetector : MonoBehaviour
 
     private void FixedUpdate()
     {
+        if (manager == null)
+            return;
+
+        // 地形の下へすり抜けた粒（盛り上げ更新や掘削穴ですり抜けた場合）は、落下し続ける前に即座に回収へ渡す。
+        if (manager.IsRockUnderground(transform.position, pos_last_terrain_collision))
+        {
+            manager.OnRockTerrainCollision(this.gameObject);
+            return;
+        }
+
         var now = Time.timeAsDouble;
         if (now - timecreated > 1.5)
         {
             var rigidbody = GetComponent<Rigidbody>();
-
-            var velocity = rigidbody.velocity.sqrMagnitude;
-            if (velocity < 0.2 && Vector3.Distance(transform.position, pos_last_terrain_collision) < 0.1)
+            var velocity = rigidbody != null ? rigidbody.velocity.sqrMagnitude : 0.0f;
+            // Terrain に直接触れて静止した粒に加え、他の粒の山の上に積もって直接 Terrain に触れていない粒も
+            // 地表付近で静止していれば回収対象にする（下層回収時のすり抜け・残留を防ぐ）。
+            if (velocity < 0.2f &&
+                (Vector3.Distance(transform.position, pos_last_terrain_collision) < 0.1f ||
+                 manager.IsNearTerrainForDeposit(transform.position)))
             {
                 manager.OnRockTerrainCollision(this.gameObject);
             }
-        }
-        if (this.transform.position.y - pos_last_terrain_collision.y < -1.0)
-        {
-            manager.OnRockTerrainCollision(this.gameObject);
         }
     }
 }
@@ -152,6 +161,22 @@ public class SoilParticleSettings : MonoBehaviour
     [System.NonSerialized] public int diagPeriodicSyncCount;
     // true の間は地形の当たり判定（TerrainData）への書き込みを止める切り分け用の指定（試験だけが使う）。
     [System.NonSerialized] public bool diagFreezeTerrainWrites;
+    [Tooltip("バケット中心からこの距離(m)以内の粒は、バケット内で扱われているものとして地形へ戻さない。" +
+             "TB20e のバケット半径は約 0.50 m のため 0.65 m 前後が目安（従来の 2.0 m は大型機向け）")]
+    public float bucketKeepDistance = 0.65f;
+
+    [Tooltip("他の粒の上に積もって Terrain に直接触れていない粒でも、地表からこの高さ(m)以内で静止していれば回収対象にする")]
+    public float maxPileDepositHeight = 0.45f;
+
+    [Header("発生量の調節（処理落ち対策。地形から削る総体積は保存）")]
+    [Tooltip("粒 1 個が代表する土の体積の倍率（見た目の半径 particleVisualRadius の球体積に対する倍率）。" +
+             "大きくすると同じ掘削量でも出る粒の数が減る。1 以下は従来どおり 1 倍")]
+    public float particleVolumeMultiplier = 1.0f;
+
+    [Tooltip("同時に存在できる土の粒の上限。0 以下は無制限（従来どおり）。" +
+             "上限を超えた時はバケット外にある古い粒から地形へ戻す（移動中は保留キューへ移し静止後に戻す）")]
+    public int maxActiveParticles = 0;
+
     [Tooltip("機体（TB20e）が動いている間は、こぼれた粒を地形へ戻さず粒のまま地面に残し、機体が静止してから戻す。" +
              "地形の当たり判定を更新すると履帯との接触が作り直され、旋回中は車体が衝撃を受けるため")]
     public bool deferDepositWhileMachineMoves = false;
@@ -196,13 +221,23 @@ public class SoilParticleSettings : MonoBehaviour
     private bool crawlerCollidersInitialized = false;
     private ConvexHullCalculator calc;
     private List<GameObject> buckets;
+    private float baseUnitVolume;
     private float particle_volume;
     private List<Mesh> mesh_patterns;
     private double last_created_time = 0.0;
+    // 移動中に間引かれた／地形下へ抜けた粒の「後で地形へ戻すべき体積」を保持するキュー。
+    private readonly List<(Vector3 pos, float volume)> pendingDeposits = new List<(Vector3 pos, float volume)>();
+    private bool terrainHeightmapDirty = false;
+    private float depositGraceRemainingSeconds = 0.0f;
+    private int consecutiveMovingSteps = 0;
+    private bool deferReadbackInBatch = false;
+    private readonly HashSet<Vector2Int> batchDirtyCells = new HashSet<Vector2Int>();
+    private Terrain cachedTerrain = null;
 
     private ParticleForceJob job;
     private JobHandle job_handle;
     private bool job_started = false;
+    private int jobCapacity = 0;
     private NativeArray<float3> job_positions;
     private NativeArray<float3> job_stickForces;
     private NativeArray<float3> job_repulseForces;
@@ -256,7 +291,8 @@ public class SoilParticleSettings : MonoBehaviour
         calc = new ConvexHullCalculator();
         rocks = new List<GameObject>();
         buckets = new List<GameObject>();
-        particle_volume = (float)(4.0 / 3.0 * Math.PI * Math.Pow(particleVisualRadius, 3));
+        baseUnitVolume = (float)(4.0 / 3.0 * Math.PI * Math.Pow(particleVisualRadius, 3));
+        RefreshEffectiveParticleVolume();
         mesh_patterns = new List<Mesh>();
         for (int i = 0; i < 10; i++)
         {
@@ -346,8 +382,17 @@ public class SoilParticleSettings : MonoBehaviour
         }
     }
 
+    /// <summary>particleVisualRadius と particleVolumeMultiplier から粒 1 個の代表体積を更新する。</summary>
+    public void RefreshEffectiveParticleVolume()
+    {
+        baseUnitVolume = (float)(4.0 / 3.0 * Math.PI * Math.Pow(particleVisualRadius, 3));
+        particle_volume = baseUnitVolume * Mathf.Max(1.0f, particleVolumeMultiplier);
+    }
+
     private void CreateRock(Vector3 point)
     {
+        EnforceMaxActiveParticles();
+
         var rock = Instantiate(rockPrefab);
         IgnoreCrawlerCollisions(rock);
 
@@ -564,18 +609,25 @@ public class SoilParticleSettings : MonoBehaviour
                 return;
             }
 
-            // 従来の掘削（硬さの設定なし）: 触れていれば最短 0.01 s ごとに粒 1 個分を削り、粒を 1 個出す。
-            var rockSpawnPoint = GetBucketInteriorSpawnPoint(terrainPoint, bucketPosition, contact.normal);
-            DiagLogModify("dig", terrainPoint);
-            ModifyTerrain(terrainPoint, -particle_volume);
-            CreateRock(rockSpawnPoint);
+            // 従来の掘削（硬さの設定なし）: 触れていれば最短 0.01 s ごとに基準体積（baseUnitVolume）分を積み上げ、
+            // particle_volume（= baseUnitVolume * particleVolumeMultiplier）に達した時にまとめて削って粒を 1 個出す。
+            // 削った体積と生成した粒の代表体積は一致させ、粒を減らしても総掘削量は変えない。
+            pendingParticleVolume += baseUnitVolume;
             last_created_time = now;
-            diagDigEvents++;
-            diagRocksSpawned++;
-            diagRemovedVolume += particle_volume;
-            if (diagRecordContacts)
-                diagContactLog.AppendLine(string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:F4},d,{1:F2},{2:F2},{3},{4:F6},0,{5:F3},{6:F3},{7:F3},{8:F2}",
-                    now, forceThis, contactForceSum, other.contactCount, particle_volume, terrainPoint.x, terrainPoint.y, terrainPoint.z, FilteredForceNow(now)));
+            if (pendingParticleVolume >= particle_volume)
+            {
+                pendingParticleVolume -= particle_volume;
+                var rockSpawnPoint = GetBucketInteriorSpawnPoint(terrainPoint, bucketPosition, contact.normal);
+                DiagLogModify("dig", terrainPoint);
+                ModifyTerrain(terrainPoint, -particle_volume);
+                CreateRock(rockSpawnPoint);
+                diagDigEvents++;
+                diagRocksSpawned++;
+                diagRemovedVolume += particle_volume;
+                if (diagRecordContacts)
+                    diagContactLog.AppendLine(string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:F4},d,{1:F2},{2:F2},{3},{4:F6},{5:F6},{6:F3},{7:F3},{8:F3},{9:F2}",
+                        now, forceThis, contactForceSum, other.contactCount, particle_volume, pendingParticleVolume, terrainPoint.x, terrainPoint.y, terrainPoint.z, FilteredForceNow(now)));
+            }
         }
     }
 
@@ -610,35 +662,218 @@ public class SoilParticleSettings : MonoBehaviour
         }
     }
 
-    public void OnRockTerrainCollision(GameObject rock)
+    /// <summary>指定座標が登録済みバケットの bucketKeepDistance 以内なら true。</summary>
+    private bool IsNearBucket(Vector3 pos)
     {
-        // bucketとの距離が2m以上離れている場合のみ地形に粒子を回収する
-        foreach(var bucket in buckets)
+        float keepDist = Mathf.Max(0.0f, bucketKeepDistance);
+        foreach (var bucket in buckets)
         {
-            var dist = Vector3.Distance(bucket.transform.position, rock.transform.position);
-            if (dist < 2.0) {
-                return;
+            if (bucket != null && Vector3.Distance(bucket.transform.position, pos) < keepDist)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>指定座標の地表ワールド Y を取得する。</summary>
+    private bool TryGetTerrainSurfaceY(Vector3 pos, out float surfaceY)
+    {
+        if (cachedTerrain == null) cachedTerrain = GetComponent<Terrain>();
+        if (cachedTerrain == null) { surfaceY = 0f; return false; }
+        surfaceY = cachedTerrain.SampleHeight(pos) + cachedTerrain.transform.position.y;
+        return true;
+    }
+
+    /// <summary>粒が地形面より下へすり抜けたかを判定する。</summary>
+    public bool IsRockUnderground(Vector3 pos, Vector3 posLastTerrainCollision)
+    {
+        if (pos.y - posLastTerrainCollision.y < -1.0f)
+            return true;
+        return TryGetTerrainSurfaceY(pos, out float surfaceY) && pos.y < surfaceY - 0.30f;
+    }
+
+    /// <summary>他の粒の上に積もって Terrain に直接触れていない粒が、地表付近で回収対象高さにあるかを判定する。</summary>
+    public bool IsNearTerrainForDeposit(Vector3 pos)
+    {
+        if (!TryGetTerrainSurfaceY(pos, out float surfaceY))
+            return false;
+        float maxH = Mathf.Max(maxPileDepositHeight, particleVisualRadius * 4.0f);
+        return pos.y - surfaceY <= maxH;
+    }
+
+    /// <summary>
+    /// 同時存在粒数の上限（maxActiveParticles）を超えないよう、バケット内を除いた古い粒から回収・破棄する。
+    /// 機体移動中（!IsMachineSettled()）は TerrainCollider への書き込みを保留キューへ逃がし、旋回中の衝撃を防ぐ。
+    /// </summary>
+    private void EnforceMaxActiveParticles()
+    {
+        if (maxActiveParticles <= 0)
+            return;
+        for (int i = 0; i < rocks.Count && rocks.Count >= maxActiveParticles; )
+        {
+            var oldRock = rocks[i];
+            if (oldRock == null)
+            {
+                rocks.RemoveAt(i);
+                continue;
+            }
+            if (IsNearBucket(oldRock.transform.position))
+            {
+                i++;
+                continue;
+            }
+            DepositOrQueueParticle(oldRock, "deposit_evict");
+        }
+    }
+
+    /// <summary>粒 1 個を地形へ戻す（移動中保留が有効なら pendingDeposits へ積むか、機体下なら破棄のみ）。</summary>
+    private void DepositOrQueueParticle(GameObject rock, string caller)
+    {
+        Vector3 pos = rock.transform.position;
+        if (excludeDepositUnderBodies && IsDepositUnderBody(pos, rock))
+        {
+            Destroy(rock);
+            rocks.Remove(rock);
+            return;
+        }
+        if (deferDepositWhileMachineMoves && !IsMachineSettled())
+        {
+            pendingDeposits.Add((pos, particle_volume));
+            Destroy(rock);
+            rocks.Remove(rock);
+            return;
+        }
+        DiagLogModify(caller, pos);
+        ModifyTerrain(pos, particle_volume);
+        depositGraceRemainingSeconds = PostDepositGraceSeconds;
+        Destroy(rock);
+        rocks.Remove(rock);
+    }
+
+    /// <summary>
+    /// 機体が静止した時に、保留キュー（pendingDeposits）と静止済みの粒を 1 回のステップでまとめて地形へ戻す。
+    /// 連続した複数ステップで SyncHeightmap() を何度も呼ぶと履帯の接触再構築が共振することがあるため、
+    /// Dig.compute を先にまとめて実行し、重複セルを除いた 5×5 読み戻しと 1 回の SyncHeightmap() で終える。
+    /// </summary>
+    private void FlushSettledDepositsBatch()
+    {
+        if (pendingDeposits.Count == 0 && rocks.Count == 0)
+            return;
+
+        deferReadbackInBatch = true;
+        batchDirtyCells.Clear();
+        try
+        {
+            for (int i = 0; i < pendingDeposits.Count; i++)
+            {
+                var item = pendingDeposits[i];
+                if (excludeDepositUnderBodies && IsDepositUnderBody(item.pos, null))
+                    continue;
+                DiagLogModify("deposit_pending", item.pos);
+                ModifyTerrain(item.pos, item.volume);
+                depositGraceRemainingSeconds = PostDepositGraceSeconds;
+            }
+            pendingDeposits.Clear();
+
+            double now = Time.timeAsDouble;
+            for (int i = rocks.Count - 1; i >= 0; i--)
+            {
+                var rock = rocks[i];
+                if (rock == null) { rocks.RemoveAt(i); continue; }
+                var det = rock.GetComponent<RockObjectDetector>();
+                bool underground = det != null && IsRockUnderground(rock.transform.position, det.pos_last_terrain_collision);
+                if (!underground && IsNearBucket(rock.transform.position))
+                    continue;
+                bool ready = underground;
+                if (!ready && det != null && now - det.timecreated > 1.5)
+                {
+                    var rb = rock.GetComponent<Rigidbody>();
+                    float velSq = rb != null ? rb.velocity.sqrMagnitude : 0.0f;
+                    if (velSq < 0.2f &&
+                        (Vector3.Distance(rock.transform.position, det.pos_last_terrain_collision) < 0.1f ||
+                         IsNearTerrainForDeposit(rock.transform.position)))
+                    {
+                        ready = true;
+                    }
+                }
+                if (!ready)
+                    continue;
+
+                if (excludeDepositUnderBodies && IsDepositUnderBody(rock.transform.position, rock))
+                {
+                    Destroy(rock);
+                    rocks.RemoveAt(i);
+                    continue;
+                }
+                DiagLogModify("deposit", rock.transform.position);
+                ModifyTerrain(rock.transform.position, particle_volume);
+                depositGraceRemainingSeconds = PostDepositGraceSeconds;
+                Destroy(rock);
+                rocks.RemoveAt(i);
             }
         }
-        // 機体が動いている間は、粒を地形へ戻さず粒のまま地面に残す（RockObjectDetector が毎物理更新でここを呼ぶので、
-        // 機体が静止して deferredDepositSettleSeconds 経てば自然に戻る）。
-        // 理由: 地形の高さを書くと、書いた範囲の大小や高さの変化の有無にかかわらず、TerrainCollider との接触が
-        // 作り直される。旋回中は車体が旋回の反力を履帯と地面の摩擦で受けているので、接触が作り直されて摩擦の
-        // 蓄えが解放されると、車体ヨー角速度が 20〜37°/s 跳ねる衝撃になる。
-        // （2026-12-17、Tb20eDigSwingTest "_cycles2" の _var1〜_var3 で、書き込み直後 30 ms 以内に履帯×地形の
-        // 接触途切れが出た割合は 53〜82%（旋回中の無作為な時刻では 11〜21%）。高さの変化を 0 にしても 81〜94%。
-        // 書き込みを保留すると旋回中の接触途切れは 0 回、ヨー角速度の最大は 1.3〜2.3°/s になった。）
-        // 静止後に戻す待ち時間は、旋回の反力と車体の揺れが収まる分（Tb20eDigSwingTest の旋回終了後のロールの収束）を見込む。
-        // 副作用: 作業中にこぼれた土は、作業の手が止まるまで粒のまま地面に残り、盛り上がりとして当たり判定に出ない。
-        if (deferDepositWhileMachineMoves && !IsMachineSettled())
+        finally
+        {
+            deferReadbackInBatch = false;
+            FlushBatchDirtyCells();
+        }
+    }
+
+    /// <summary>一括堆積で変更した heightmap セル（重複排除済み）だけを GPU から読み戻す。</summary>
+    private void FlushBatchDirtyCells()
+    {
+        if (batchDirtyCells.Count == 0 || !enable)
             return;
-        // 機体（履帯など）が載っている場所へは地形として戻さず、粒を消すだけにする。
-        // 地形の盛り上がりは 3×3 セル（約 0.6 m 四方）へ一度に足されるため、こぼれた粒が履帯の下や脇で
-        // 地形へ戻ると、硬い履帯の当たり判定が数 mm〜数 cm の段差に載り、旋回で重心が横へ動くたびに
-        // 車体がロール方向へ揺れる（2026-12-16、Tb20eDigSwingTest の "_cycles2" と "_nodeposit" の比較で確認）。
-        // 実機では、履帯の下に落ちた少量のほぐれた土は接地圧（TB20e 仕様 32.1 kPa）で押しつぶされ、
-        // 機体を傾けるほどの段差にはならない。硬い TerrainCollider ではこの締め固めを表せないので、
-        // 機体の下に盛らないことで近似する。消える体積は粒 1 個分（数 L 未満）で、掘削量全体に比べて小さい。
+        if (diagFreezeTerrainWrites && !diagFreezePeriodicOnly)
+        {
+            batchDirtyCells.Clear();
+            return;
+        }
+        var terrainData = GetComponent<Terrain>().terrainData;
+        RenderTexture prevRT = RenderTexture.active;
+        RenderTexture.active = heightmapRT0;
+        foreach (var cell in batchDirtyCells)
+        {
+            RectInt rect = ClampRectToBounds(new RectInt(cell.x - 2, cell.y - 2, 5, 5), xRes, yRes);
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            if (!tiler)
+            {
+                terrainData.CopyActiveRenderTextureToHeightmap(rect, rect.min, TerrainHeightmapSyncControl.None);
+            }
+            else
+            {
+                Vector3 pt = transform.position + new Vector3((float)cell.x / (xRes - 1) * terrainData.size.x, 0f, (float)cell.y / (yRes - 1) * terrainData.size.z);
+                CopyActiveRenderTextureToHeightmapTiled(rect, pt);
+            }
+            terrainHeightmapDirty = true;
+        }
+        RenderTexture.active = prevRT;
+        batchDirtyCells.Clear();
+    }
+
+    public void OnRockTerrainCollision(GameObject rock)
+    {
+        if (rock == null)
+            return;
+
+        var det = rock.GetComponent<RockObjectDetector>();
+        bool underground = det != null && IsRockUnderground(rock.transform.position, det.pos_last_terrain_collision);
+
+        // バケット中心から bucketKeepDistance 以内の粒は作業中の土として保持する（地形下すり抜けは除く）。
+        if (!underground && IsNearBucket(rock.transform.position))
+            return;
+
+        // 機体が動いている間は、粒を地形へ戻さず粒のまま地面に残す（旋回中に TerrainCollider の接触が
+        // 作り直されて車体ヨー角速度が跳ねる衝撃を防ぐため）。
+        // ただし地形の下へすり抜けた粒は、落下し続けて残留しないよう GameObject を破棄して
+        // pendingDeposits キューへ退避し、機体静止後にまとめて地形へ戻す。
+        if (deferDepositWhileMachineMoves && !IsMachineSettled())
+        {
+            if (underground)
+                DepositOrQueueParticle(rock, "deposit");
+            return;
+        }
+
+        // 機体（履帯・ブレード等）が載っている場所へは地形として戻さず、粒を消すだけにする。
         if (excludeDepositUnderBodies && IsDepositUnderBody(rock.transform.position, rock))
         {
             Destroy(rock);
@@ -647,6 +882,7 @@ public class SoilParticleSettings : MonoBehaviour
         }
         DiagLogModify("deposit", rock.transform.position);
         ModifyTerrain(rock.transform.position, particle_volume);
+        depositGraceRemainingSeconds = PostDepositGraceSeconds;
         Destroy(rock);
         rocks.Remove(rock);
     }
@@ -664,6 +900,11 @@ public class SoilParticleSettings : MonoBehaviour
     // 旋回の全速（20°/s ＝ 0.35 rad/s）やブーム・アームの動作は十分上回る。
     private const float MachineSettledLinearSpeed = 0.04f;
     private const float MachineSettledAngularSpeed = 0.04f;
+    // 堆積による TerrainCollider 更新直後に履帯・リンクへ生じる微小な再接触振動で、
+    // 静止タイマが 0 に戻って残りの粒が永久に保留されるのを防ぐための猶予時間と上限速度。
+    private const float PostDepositGraceSeconds = 0.5f;
+    private const float PostDepositRealMoveLinear = 0.35f;
+    private const float PostDepositRealMoveAngular = 0.35f;
     // 機体が見つからない（まだ生成されていない）時に探し直す間隔 [s]
     private const float MachineBodiesRetrySeconds = 2.0f;
 
@@ -715,7 +956,20 @@ public class SoilParticleSettings : MonoBehaviour
         moving = maxLin > MachineSettledLinearSpeed || maxAng > MachineSettledAngularSpeed;
         diagMachineMaxLinear = maxLin;
         diagMachineMaxAngular = maxAng;
-        machineSettledSeconds = moving ? 0.0f : machineSettledSeconds + Time.fixedDeltaTime;
+        consecutiveMovingSteps = moving ? consecutiveMovingSteps + 1 : 0;
+        bool sustainedOrLargeMove = (maxLin > 0.12f || maxAng > 0.12f) || consecutiveMovingSteps >= 3;
+        if (depositGraceRemainingSeconds > 0.0f)
+        {
+            depositGraceRemainingSeconds = Mathf.Max(0.0f, depositGraceRemainingSeconds - Time.fixedDeltaTime);
+            // 堆積書き戻し直後の微小な接触更新揺らぎ（<= 0.35、排土板等のばね振動）では静止済みの状態を維持し、
+            // 本格的な運転再開（> 0.35）でのみ静止タイマをリセットする。
+            if (maxLin > PostDepositRealMoveLinear || maxAng > PostDepositRealMoveAngular)
+                machineSettledSeconds = 0.0f;
+        }
+        else
+        {
+            machineSettledSeconds = sustainedOrLargeMove ? 0.0f : machineSettledSeconds + Time.fixedDeltaTime;
+        }
     }
 
     /// <summary>
@@ -733,9 +987,10 @@ public class SoilParticleSettings : MonoBehaviour
         float cell = terrainData.size.x / (terrainData.heightmapResolution - 1);
         float halfWidth = 1.5f * cell;
         float groundY = terrain.SampleHeight(point) + terrain.transform.position.y;
-        // 地表から depositBodyClearance の高さまでを調べる。上部旋回体の底やブームなど、地面から離れた部品は数えない。
-        var center = new Vector3(point.x, groundY + depositBodyClearance * 0.5f, point.z);
-        var halfExtents = new Vector3(halfWidth, depositBodyClearance * 0.5f, halfWidth);
+        // 地表から depositBodyClearance（粒が機体上部に乗っている時は粒位置まで）を調べる。
+        float topY = Mathf.Max(groundY + depositBodyClearance, point.y + particleVisualRadius);
+        var center = new Vector3(point.x, 0.5f * (groundY + topY), point.z);
+        var halfExtents = new Vector3(halfWidth, 0.5f * (topY - groundY), halfWidth);
         foreach (var col in Physics.OverlapBox(center, halfExtents, Quaternion.identity, ~0, QueryTriggerInteraction.Ignore))
         {
             if (col.gameObject == rock || col.GetComponent<RockObjectDetector>() != null) continue;
@@ -747,6 +1002,8 @@ public class SoilParticleSettings : MonoBehaviour
     [BurstCompile]
     private struct ParticleForceJob : IJobParallelFor
     {
+        [ReadOnly]
+        public int particleCount;
         [ReadOnly]
         public float particleStickDistance;
         [ReadOnly]
@@ -763,7 +1020,7 @@ public class SoilParticleSettings : MonoBehaviour
             var rock1 = positions[index];
             var stickvector = new float3(0, 0, 0);
             var repulvector = new float3(0, 0, 0);
-            for (var j = 0; j < positions.Length; j++)
+            for (var j = 0; j < particleCount; j++)
             {
                 var rock2 = positions[j];
                 float dist = math.distance(rock1, rock2);
@@ -781,28 +1038,36 @@ public class SoilParticleSettings : MonoBehaviour
         }
     }
 
-    private void Destroy()
+    private void DisposeParticleJobArrays()
     {
         if (job_started)
         {
             job_handle.Complete();
-            job_positions.Dispose();
-            job_stickForces.Dispose();
-            job_repulseForces.Dispose();
+            job_started = false;
         }
+        if (job_positions.IsCreated) job_positions.Dispose();
+        if (job_stickForces.IsCreated) job_stickForces.Dispose();
+        if (job_repulseForces.IsCreated) job_repulseForces.Dispose();
+        jobCapacity = 0;
     }
 
-    // Update is called once per frame
+    private void OnDestroy()
+    {
+        DisposeParticleJobArrays();
+    }
+
     void UpdateStickForce()
     {
         if (job_started)
         {
             job_handle.Complete();
-            if (rocks.Count == job.stickForces.Length && rocks.Count == job.repulseForces.Length)
+            job_started = false;
+            if (rocks.Count == job.particleCount)
             {
                 for (var i = 0; i < rocks.Count; i++)
                 {
                     var rock1 = rocks[i];
+                    if (rock1 == null) continue;
                     var stick = job.stickForces[i];
                     var repulse = job.repulseForces[i];
                     if (!float.IsNaN(repulse.x))
@@ -815,29 +1080,38 @@ public class SoilParticleSettings : MonoBehaviour
                     }
                 }
             }
-            job_positions.Dispose();
-            job_stickForces.Dispose();
-            job_repulseForces.Dispose();
         }
 
-        job_positions = new NativeArray<float3>(rocks.Count, Allocator.Persistent);
-        job_stickForces = new NativeArray<float3>(rocks.Count, Allocator.Persistent);
-        job_repulseForces = new NativeArray<float3>(rocks.Count, Allocator.Persistent);
+        // 粒が 1 個以下なら粒子間力は発生しないため Job 予約を省く。
+        if (rocks.Count <= 1)
+            return;
+
+        if (rocks.Count > jobCapacity)
+        {
+            if (job_positions.IsCreated) job_positions.Dispose();
+            if (job_stickForces.IsCreated) job_stickForces.Dispose();
+            if (job_repulseForces.IsCreated) job_repulseForces.Dispose();
+            jobCapacity = Mathf.Max(rocks.Count, 32);
+            job_positions = new NativeArray<float3>(jobCapacity, Allocator.Persistent);
+            job_stickForces = new NativeArray<float3>(jobCapacity, Allocator.Persistent);
+            job_repulseForces = new NativeArray<float3>(jobCapacity, Allocator.Persistent);
+        }
 
         for (var i = 0; i < rocks.Count; i++)
         {
             var rock1 = rocks[i];
-            job_positions[i] = rock1.transform.position;
+            job_positions[i] = rock1 != null ? (float3)rock1.transform.position : float3.zero;
         }
 
         job = new ParticleForceJob();
+        job.particleCount = rocks.Count;
         job.particleStickDistance = (float)SoilParticleSettings.instance.partileStickDistance;
         job.particleRepulseDistance = (float)SoilParticleSettings.instance.partileRepulseDistance;
         job.positions = job_positions;
         job.stickForces = job_stickForces;
         job.repulseForces = job_repulseForces;
 
-        job_handle = job.Schedule(job_positions.Length, 1);
+        job_handle = job.Schedule(rocks.Count, 8);
         job_started = true;
     }
 
@@ -887,6 +1161,7 @@ public class SoilParticleSettings : MonoBehaviour
 
     void OnApplicationQuit()
     {
+        DisposeParticleJobArrays();
         DumpDiagContacts(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "tb20e_unity_bridge", "soil_contacts.csv"));
         if (heightmapRT0 != null) heightmapRT0.Release();
         if (heightmapRT1 != null) heightmapRT1.Release();
@@ -921,7 +1196,16 @@ public class SoilParticleSettings : MonoBehaviour
             return;
         }
 
-        RectInt rect = new RectInt(posXInTerrain - 10, posYInTerrain - 10, 20, 20);
+        if (deferReadbackInBatch)
+        {
+            batchDirtyCells.Add(new Vector2Int(posXInTerrain, posYInTerrain));
+            RenderTexture.active = prevRT;
+            return;
+        }
+
+        // Dig.compute は中心 3×3 セルだけを書き換えるため、1 セル余白を含む 5×5 だけを GPU から読み戻す。
+        // 従来の 20×20（±1.95 m）では堆積位置が履帯から 1 m 以上離れていても履帯直下まで上書きしていた。
+        RectInt rect = new RectInt(posXInTerrain - 2, posYInTerrain - 2, 5, 5);
         rect = ClampRectToBounds(rect, xRes, yRes);
         if (rect.width <= 0 || rect.height <= 0)
         {
@@ -933,6 +1217,7 @@ public class SoilParticleSettings : MonoBehaviour
         } else {
             CopyActiveRenderTextureToHeightmapTiled(rect, point);
         }
+        terrainHeightmapDirty = true;
 
         RenderTexture.active = prevRT;
     }
@@ -1020,6 +1305,8 @@ public class SoilParticleSettings : MonoBehaviour
 
         UpdateStickForce();
         UpdateMachineSettled();
+        if (!deferDepositWhileMachineMoves || IsMachineSettled())
+            FlushSettledDepositsBatch();
 
         var terrainData = gameObject.GetComponent<Terrain>().terrainData;
 
@@ -1068,18 +1355,24 @@ public class SoilParticleSettings : MonoBehaviour
                         // in case if the terrain is tiled
                         CopyActiveRenderTextureToHeightmapTiled(rect, base_link.transform.position);
                     }
+                    terrainHeightmapDirty = true;
                 }
             }
 
             timeElapsed = 0.0f;
         }
 
-        if (!tiler) {
-            terrainData.SyncHeightmap();
-        } else {
-            foreach (var t in tiler.terrains) {
-                t.GetComponent<Terrain>().terrainData.SyncHeightmap();
+        // heightmap を実際に書き換えた物理ステップだけ SyncHeightmap() を呼ぶ（無変更ステップの毎回同期を省く）。
+        if (terrainHeightmapDirty)
+        {
+            if (!tiler) {
+                terrainData.SyncHeightmap();
+            } else {
+                foreach (var t in tiler.terrains) {
+                    t.GetComponent<Terrain>().terrainData.SyncHeightmap();
+                }
             }
+            terrainHeightmapDirty = false;
         }
 
         // swap
