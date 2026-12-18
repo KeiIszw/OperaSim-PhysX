@@ -10,19 +10,19 @@ using UnityEngine;
 /// これがないと、保持中の小さな補正レバー（数%）で中立保持が外れ、速度差×velocityResistance の
 /// 弱い力しか残らず、掘削の反力で関節が10°以上押し流される（2026-11-13の掘削試験）。
 /// また、任意で操作中の停止時トルク上限（xDrive.forceLimit）をレバー量の関数にでき、
-/// 速度駆動と逆流防止ばねの両方に同じ上限がかかる（既定は無効＝シーンの forceLimit を保つ）。
+/// 速度駆動と逆流防止ばねの両方に同じ上限がかかる（既定は無効＝シーンの forceLimit を保つ。
+/// TB20e（ロードセンシング）では停止時の力はレバー量に依らずリリーフ相当になるのが原理のため
+/// SimpleScene では無効。オープンセンタ機などの比較用）。
 /// </summary>
 public class Tb20eLeverController : MonoBehaviour
 {
     /// <summary>
     /// レバー操作量 [%] に対する停止時トルク上限倍率の折れ線点。
-    /// TB20e 実機の油圧仕様（Takeuchi TB20e Brochure 2023/2026: Load Sensing System +
-    /// Electrohydraulic Joysticks + 2電動モータ駆動固定容量ギアポンプ P1 50.7 L/min・20.6 MPa,
-    /// P2 10.0 L/min・19.6 MPa）に基づく。ロードセンシング系では停止時（流量0）の圧力が
-    /// 小さめのレバーでも立ち上がる一方、微操作域（0〜30%）のブリード・比例制御により
-    /// 自重保持を超えつつ急激な浮き上がりを抑え、50% 付近でリリーフ近くへ到達する曲線を表現できる。
-    /// なおブーム最大トルクは TB216（内径 60 mm、TB20e 本機値は非公開）代用と Unity ピン幾何
-    /// （最大モーメントアーム 0.261 m）の積で約 15.2 kN·m となり、現行推定 17.2 kN·m と約11%差で整合する。
+    /// TB20e（ロードセンシング）では停止時の力はレバー量に依らずリリーフ相当になるのが原理のため
+    /// SimpleScene では無効。オープンセンタ機などの比較用。
+    /// （参考: Takeuchi TB20e Brochure 2023/2026 の仕様は Load Sensing System + 2電動モータ駆動
+    /// 固定容量ギアポンプ P1 50.7 L/min・20.6 MPa, P2 10.0 L/min・19.6 MPa。ブーム最大トルクは
+    /// TB216 内径 60 mm 代用と Unity ピン幾何 0.261 m の積で約 15.2 kN·m となり、現行推定 17.2 kN·m と約11%差。）
     /// </summary>
     [Serializable]
     public struct ForceLimitCurvePoint
