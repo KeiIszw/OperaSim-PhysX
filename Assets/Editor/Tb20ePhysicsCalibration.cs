@@ -58,6 +58,17 @@ public static class Tb20ePhysicsCalibration
     // 薄い部品で特定の軸の慣性が極端に小さくなると、ArticulationBody のソルバが不安定になるのを防ぐ。
     const float MinPrincipalInertia = 0.02f;
 
+    // ---- 2c. 車体 BoxCollider の最低地上高 ----
+    // 出典: Takeuchi TB20e Brochure（TMHA 2023 仕様書、記号 N）: 最低地上高 205 mm。
+    // 履帯底面（車体ローカル y ≈ -0.436 m）から 0.205 m 上を BoxCollider 下端にし、
+    // 左右履帯の内側隙間（x ∈ [-0.260, +0.260] m、幅 0.520 m）に収まる幅 0.50 m にして
+    // 履帯・地面・上部旋回体（底面 y ≈ +0.003 m）と干渉しないようにする。
+    const float TargetGroundClearanceMeters = 0.205f;
+    const float ChassisBoxWidthMeters = 0.50f;
+    const float ChassisBoxHeightMeters = 0.16f;
+    const float ChassisBoxLengthMeters = 0.73f;
+    const float ChassisBoxCenterZMeters = -0.09f;
+
     // ---- 3. 押す力 ----
     // Unity の速度駆動は「トルク = velocityResistance × (目標角速度 − 実角速度)[rad/s]」を forceLimit で切る。
     // 油圧は流量で速度が決まり、圧力がリリーフに達すると止まるので、全速の 10% 遅れたところで
@@ -158,6 +169,23 @@ public static class Tb20ePhysicsCalibration
         {
             var body = FindDeep(root, linkName)?.GetComponent<ArticulationBody>();
             if (body != null) ApplyMeshDerivedMassProperties(body, report);
+        }
+
+        // 2c. 車体 BoxCollider の最低地上高を実機仕様（205 mm）に合わせる（2026-12-18）
+        // 元の center=(0, 0.15, -0.09), size=(0.80, 0.16, 0.73) は下端が地上 506 mm に浮き、
+        // 幅 0.80 m は履帯高さへ下げると左右履帯と重なるため、履帯内側に収まる幅へ調整する。
+        var chassisBox = root.GetComponent<BoxCollider>();
+        if (chassisBox != null)
+        {
+            float trackBottomY = TrackBottomLocalY(root);
+            float boxBottomY = trackBottomY + TargetGroundClearanceMeters;
+            var newCenter = new Vector3(0f, boxBottomY + ChassisBoxHeightMeters * 0.5f, ChassisBoxCenterZMeters);
+            var newSize = new Vector3(ChassisBoxWidthMeters, ChassisBoxHeightMeters, ChassisBoxLengthMeters);
+            Undo.RecordObject(chassisBox, "TB20e chassis ground clearance");
+            report.AppendLine($"chassis BoxCollider: center {chassisBox.center:F4}->{newCenter:F4}, size {chassisBox.size:F4}->{newSize:F4} (clearance={(boxBottomY - trackBottomY):F4} m)");
+            chassisBox.center = newCenter;
+            chassisBox.size = newSize;
+            EditorUtility.SetDirty(chassisBox);
         }
 
         // 3. 上部旋回体の重心（ブームの向きを前として、旋回中心の後ろ・低い位置）
@@ -309,6 +337,23 @@ public static class Tb20ePhysicsCalibration
 
     /// <summary>関節の回転中心（anchor）のワールド座標。</summary>
     static Vector3 Pivot(ArticulationBody body) => body.transform.TransformPoint(body.anchorPosition);
+
+    /// <summary>履帯メッシュ（crawler_tracks/left_track）の最小ローカル Y を返す。無ければ -0.436 m。</summary>
+    static float TrackBottomLocalY(Transform root)
+    {
+        float minY = float.PositiveInfinity;
+        var leftTrack = root.Find("crawler_tracks/left_track");
+        if (leftTrack != null)
+        {
+            foreach (var mc in leftTrack.GetComponentsInChildren<MeshCollider>(true))
+            {
+                if (!mc.enabled || mc.sharedMesh == null) continue;
+                foreach (var v in mc.sharedMesh.vertices)
+                    minY = Mathf.Min(minY, root.InverseTransformPoint(mc.transform.TransformPoint(v)).y);
+            }
+        }
+        return float.IsPositiveInfinity(minY) ? -0.4360f : minY;
+    }
 
     /// <summary>車輪の下端の平均高さを地面の高さとみなす。</summary>
     static float GroundHeight(Transform root)
