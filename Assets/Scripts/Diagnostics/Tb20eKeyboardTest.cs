@@ -2,8 +2,8 @@
 //
 // 目的: 実際にキーを押さなくても、Tb20eKeyInput.Reader へ押下状態を注入して、次の挙動を実測で確認する。
 //       a. 各キーで対応する軸が動く向きと量   b. 離すと中立に戻り、保持（無操作ドリフトなし）
-//       c. Shift+WASDQE で視点が動き建機は動かない／Shift なしでは視点が動かない
-//       d. Shift+W 中に Shift だけ離しても建機が動かない（W を離して押し直すと動く）
+//       c. Shift+WASDQE で視点移動、Shift+IJKL で両視点（1/2切替）の角度回転ができ建機は動かない／Shift なしでは視点が動かない（ピッチ上限あり）
+//       d. Shift+W / Shift+I / Shift+J 中に Shift だけ離しても建機が動かない（キーを離して押し直すと動く）
 //       e. ROS のレバー指令が届いている間はキーが効かず、止めて 0.2 s 後から効く（"_ros" ラベルでは実際の ROS も使う）
 //       f. 同じ軸の正負同時押しで 0、別軸の同時押し、フォーカス喪失・部品の無効化で全軸 0
 // 起動: エディタの Tb20eKeyboardTestRunner が <一時フォルダ>/tb20e_unity_bridge/keyboard_test_request に
@@ -225,6 +225,96 @@ public class Tb20eKeyboardTest : MonoBehaviour
         Check("camera RightShift+W moves without boost", rightShiftMoved >= CameraMovedMeters
             && rightShiftMoved <= cameraController.freeMoveSpeed * 0.5f * 1.6f, $"moved={rightShiftMoved:F3}m");
         yield return new WaitForSeconds(0.5f);
+
+        // Shift なしの I/K/J/L では視点角度が変わらないこと。
+        var lookKeys = new[] { KeyCode.I, KeyCode.K, KeyCode.J, KeyCode.L };
+        foreach (var key in lookKeys)
+        {
+            var rot0 = camTransform.rotation;
+            pressed.Add(key);
+            yield return new WaitForSeconds(0.3f);
+            pressed.Remove(key);
+            float noShiftDeg = Quaternion.Angle(rot0, camTransform.rotation);
+            Check($"camera no-shift {key} rotation still", noShiftDeg <= 0.1f, $"rotΔ={noShiftDeg:F3}deg");
+            yield return new WaitForSeconds(0.3f);
+        }
+        // ブーム上限・バケットを戻すため K を少し押してから確認する（次の Shift+I 等の誤動作防止のため待機も挟む）。
+        pressed.Add(KeyCode.K);
+        yield return new WaitForSeconds(0.4f);
+        pressed.Remove(KeyCode.K);
+        yield return new WaitForSeconds(0.5f);
+
+        // 自由視点（2）および運転席視点（1）の双方で Shift+I/K/J/L により角度が変わり、建機が動かないこと。
+        yield return CheckShiftLookInView("free", camTransform);
+
+        pressed.Add(KeyCode.Alpha1);
+        yield return new WaitForSeconds(0.1f);
+        pressed.Remove(KeyCode.Alpha1);
+        yield return new WaitForSeconds(0.1f);
+        yield return CheckShiftLookInView("driver", camTransform);
+
+        // 自由視点へ戻し、ピッチ上限（±89°付近で反転しない）を確認する。
+        pressed.Add(KeyCode.Alpha2);
+        yield return new WaitForSeconds(0.1f);
+        pressed.Remove(KeyCode.Alpha2);
+        yield return new WaitForSeconds(0.1f);
+
+        pressed.Add(KeyCode.LeftShift);
+        pressed.Add(KeyCode.I);
+        yield return new WaitForSeconds(2.5f);
+        pressed.Remove(KeyCode.I);
+        float upDot = camTransform.forward.y;
+        float upUpY = camTransform.up.y;
+        Check("camera pitch up clamp no flip", upDot > 0.98f && upUpY > 0.0f, $"forward.y={upDot:F4} up.y={upUpY:F4}");
+
+        pressed.Add(KeyCode.K);
+        yield return new WaitForSeconds(3.0f);
+        pressed.Remove(KeyCode.K);
+        float downDot = camTransform.forward.y;
+        float downUpY = camTransform.up.y;
+        Check("camera pitch down clamp no flip", downDot < -0.98f && downUpY > 0.0f, $"forward.y={downDot:F4} up.y={downUpY:F4}");
+
+        // 水平付近へ戻しておく。
+        pressed.Add(KeyCode.I);
+        yield return new WaitForSeconds(1.0f);
+        pressed.Remove(KeyCode.I);
+        pressed.Remove(KeyCode.LeftShift);
+        yield return new WaitForSeconds(0.3f);
+    }
+
+    /// <summary>現在の視点で Shift+I/K/J/L により意図した向きへ視点が回転し、建機が動かないことを確認する。</summary>
+    IEnumerator CheckShiftLookInView(string viewName, Transform camTransform)
+    {
+        var lookSpecs = new (KeyCode key, string dir, float expectedSign)[]
+        {
+            (KeyCode.I, "pitch_up", 1.0f),
+            (KeyCode.K, "pitch_down", -1.0f),
+            (KeyCode.J, "yaw_left", -1.0f),
+            (KeyCode.L, "yaw_right", 1.0f),
+        };
+        foreach (var (key, dir, sign) in lookSpecs)
+        {
+            var rot0 = camTransform.rotation;
+            var fwd0 = camTransform.forward;
+            var machine0 = Snapshot();
+            pressed.Add(KeyCode.LeftShift);
+            yield return new WaitForSeconds(0.05f);
+            pressed.Add(key);
+            yield return new WaitForSeconds(0.4f);
+            pressed.Remove(key);
+            pressed.Remove(KeyCode.LeftShift);
+            var fwd1 = camTransform.forward;
+            float angleDeg = Quaternion.Angle(rot0, camTransform.rotation);
+            float dirDelta = dir.StartsWith("pitch")
+                ? (fwd1.y - fwd0.y)
+                : Vector3.SignedAngle(Vector3.ProjectOnPlane(fwd0, Vector3.up), Vector3.ProjectOnPlane(fwd1, Vector3.up), Vector3.up);
+            var machine1 = Snapshot();
+            float maxMachine = MaxAngleChange(machine0, machine1);
+            Check($"camera {viewName} shift+{key} ({dir}) rotates", angleDeg >= 10.0f && dirDelta * sign > 0.0f,
+                $"angleΔ={angleDeg:F2}deg dirDelta={dirDelta:F3}");
+            Check($"machine {viewName} shift+{key} still", maxMachine <= StillDegrees, $"maxAxisΔ={maxMachine:F3}deg");
+            yield return new WaitForSeconds(0.2f);
+        }
     }
 
     /// <summary>d: Shift 中に押されたキーは、離すまで建機操作に使わない。</summary>
@@ -272,6 +362,49 @@ public class Tb20eKeyboardTest : MonoBehaviour
         Check("d2 Shift release while W held: arm still", Mathf.Abs(armAfterShift) <= StillDegrees, $"armΔ={armAfterShift:F3}deg");
         pressed.Remove(KeyCode.W);
         yield return new WaitForSeconds(1.0f);
+
+        // d3: Shift+I のあと Shift だけ離して I を押し続けてもブームは動かず、I を離して押し直すと動く。
+        before = Snapshot();
+        pressed.Add(KeyCode.LeftShift);
+        yield return new WaitForSeconds(0.05f);
+        pressed.Add(KeyCode.I);
+        yield return new WaitForSeconds(0.4f);
+        pressed.Remove(KeyCode.LeftShift);
+        yield return new WaitForSeconds(0.8f);
+        var afterIRelease = Snapshot();
+        float boomHeld = afterIRelease.angles[0] - before.angles[0];
+        Check("d3 Shift+I then release Shift: boom still", Mathf.Abs(boomHeld) <= StillDegrees, $"boomΔ={boomHeld:F3}deg");
+        pressed.Remove(KeyCode.I);
+        yield return new WaitForSeconds(0.2f);
+        pressed.Add(KeyCode.I);
+        yield return new WaitForSeconds(0.8f);
+        pressed.Remove(KeyCode.I);
+        float boomRepress = Snapshot().angles[0] - afterIRelease.angles[0];
+        Check("d3 I re-press after release: boom moves", Mathf.Abs(boomRepress) >= MovedDegrees, $"boomΔ={boomRepress:F3}deg");
+        pressed.Add(KeyCode.K);
+        yield return new WaitForSeconds(0.8f);
+        pressed.Remove(KeyCode.K);
+        yield return new WaitForSeconds(0.5f);
+
+        // d4: Shift+J のあと Shift だけ離して J を押し続けてもバケットは動かず、J を離して押し直すと動く。
+        before = Snapshot();
+        pressed.Add(KeyCode.LeftShift);
+        yield return new WaitForSeconds(0.05f);
+        pressed.Add(KeyCode.J);
+        yield return new WaitForSeconds(0.4f);
+        pressed.Remove(KeyCode.LeftShift);
+        yield return new WaitForSeconds(0.8f);
+        var afterJRelease = Snapshot();
+        float bucketHeld = afterJRelease.angles[2] - before.angles[2];
+        Check("d4 Shift+J then release Shift: bucket still", Mathf.Abs(bucketHeld) <= StillDegrees, $"bucketΔ={bucketHeld:F3}deg");
+        pressed.Remove(KeyCode.J);
+        yield return new WaitForSeconds(0.2f);
+        pressed.Add(KeyCode.J);
+        yield return new WaitForSeconds(0.8f);
+        pressed.Remove(KeyCode.J);
+        float bucketRepress = Snapshot().angles[2] - afterJRelease.angles[2];
+        Check("d4 J re-press after release: bucket moves", Mathf.Abs(bucketRepress) >= MovedDegrees, $"bucketΔ={bucketRepress:F3}deg");
+        yield return new WaitForSeconds(0.5f);
     }
 
     /// <summary>e: ROS のレバー指令が届いている間はキーが効かず、止めて timeout 後からキーが効く（OnLeverCommand を直接呼んで模擬）。</summary>
@@ -506,6 +639,11 @@ public class Tb20eKeyboardTest : MonoBehaviour
         Directory.CreateDirectory(BridgeDir);
         File.WriteAllText(Path.Combine(BridgeDir, $"keyboard_test_{label}.txt"), report.ToString(), new UTF8Encoding(false));
         File.WriteAllText(DonePath, failures.ToString(CultureInfo.InvariantCulture));
+        enabled = false;
+#if UNITY_EDITOR
+        // Tb20ePushTest と同じ理由（Play 終了後の待ちが動かないことがある）で、バッチモードではここで終了する。
+        if (Application.isBatchMode) UnityEditor.EditorApplication.Exit(failures == 0 ? 0 : 1);
+#endif
     }
 
     static Transform FindDeep(Transform root, string name)

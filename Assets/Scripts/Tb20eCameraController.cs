@@ -1,11 +1,12 @@
 // TB20e シーンのカメラ操作。1キーで運転席からの一人称視点、2キーで元の自由視点に切り替える。
 //
-// 操作（両視点共通）: Shift を押している間だけ、W/S 前後、A/D 左右、E/Q 上下で移動する
-//                     （Shift なしの WASD は建機のキーボード操作 Tb20eKeyboardLever が使うので、視点は動かない）。
+// 操作（両視点共通）: Shift を押している間だけ、W/S 前後、A/D 左右、E/Q 上下で移動し、
+//                     I/K で上下（ピッチ）、J/L で左右（ヨー）に視点の角度を回す
+//                     （Shift なしの WASD/IJKL は建機のキーボード操作 Tb20eKeyboardLever が使うので、視点は動かない）。
 //                     マウス右ボタンを押したまま動かすと視点の向きを変える（押している間だけカーソルを隠す）。
 // 運転席視点では位置・向きを旋回体（Tb20eLeverController.swing の ArticulationBody）基準で持つので、
-// 旋回・走行に合わせてカメラも付いて行く。WASDQE は運転席内での目の位置の微調整になり、1キーを
-// もう一度押すと既定の目の位置・向きへ戻る。
+// 旋回・走行に合わせてカメラも付いて行く。WASDQE は運転席内での目の位置の微調整、IJKL・右ドラッグは向きの調整になり、
+// 1キーをもう一度押すと既定の目の位置・向きへ戻る。
 //
 // シーンファイルを書き換えずに使えるよう、Play開始時に Tb20eLeverController があるシーンの
 // 視点カメラ（FreeFlyCamera 付き、なければ MainCamera）へ自動で付け、その FreeFlyCamera（左クリックでカーソル固定する旧操作）を止める。
@@ -31,6 +32,8 @@ public class Tb20eCameraController : MonoBehaviour
     [Header("共通")]
     [Tooltip("右ドラッグ時の回転感度 [deg/マウス入力]。")]
     public float mouseSensitivity = 2.0f;
+    [Tooltip("Shift+I/K/J/L で視点の角度を回す速度 [deg/s]。")]
+    public float keyLookSpeed = 90.0f;
     public KeyCode driverViewKey = KeyCode.Alpha1;
     public KeyCode freeViewKey = KeyCode.Alpha2;
 
@@ -46,6 +49,8 @@ public class Tb20eCameraController : MonoBehaviour
     Vector3 savedFreePosition;
     Quaternion savedFreeRotation;
     float savedNearClip;
+    bool prevDriverKey;
+    bool prevFreeKey;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void AttachToMainCamera()
@@ -85,15 +90,22 @@ public class Tb20eCameraController : MonoBehaviour
 
     void Update()
     {
-        if (Input.GetKeyDown(driverViewKey) && upperBody != null) EnterDriverView();
-        if (Input.GetKeyDown(freeViewKey) && driverView) ExitDriverView();
+        // Tb20eKeyInput 経由で立ち上がりエッジを拾い、実入力と自動試験（Tb20eKeyboardTest）の双方で視点切替できるようにする。
+        bool driverPressed = Tb20eKeyInput.GetKey(driverViewKey);
+        bool freePressed = Tb20eKeyInput.GetKey(freeViewKey);
+        if (driverPressed && !prevDriverKey && upperBody != null) EnterDriverView();
+        if (freePressed && !prevFreeKey && driverView) ExitDriverView();
+        prevDriverKey = driverPressed;
+        prevFreeKey = freePressed;
 
         UpdateCursor();
         Vector2 look = Input.GetMouseButton(1)
             ? new Vector2(Input.GetAxis("Mouse X"), Input.GetAxis("Mouse Y")) * mouseSensitivity
             : Vector2.zero;
-        yaw += look.x;
-        pitch = Mathf.Clamp(pitch - look.y, -89.0f, 89.0f);
+        Vector2 keyLook = ReadLookKeyInput() * (keyLookSpeed * Time.unscaledDeltaTime);
+        yaw += look.x + keyLook.x;
+        // 真上・真下で姿勢が反転しないよう ±89° に制限する。
+        pitch = Mathf.Clamp(pitch - look.y - keyLook.y, -89.0f, 89.0f);
 
         Vector3 move = ReadMoveInput();
 
@@ -153,6 +165,22 @@ public class Tb20eCameraController : MonoBehaviour
         Vector3 euler = transform.eulerAngles;
         pitch = Mathf.DeltaAngle(0.0f, euler.x);
         yaw = euler.y;
+    }
+
+    /// <summary>
+    /// 視点の回転方向（x=右向きヨー正、y=上向きピッチ変化正、各 -1〜1）。
+    /// Shift を押している間だけ I/K（上下）・J/L（左右）を読み、押していなければ零ベクトル
+    /// （I/K/J/L は建機操作に使うため）。
+    /// </summary>
+    static Vector2 ReadLookKeyInput()
+    {
+        Vector2 look = Vector2.zero;
+        if (!Tb20eKeyInput.IsShiftHeld()) return look;
+        if (Tb20eKeyInput.GetKey(KeyCode.L)) look.x += 1.0f;
+        if (Tb20eKeyInput.GetKey(KeyCode.J)) look.x -= 1.0f;
+        if (Tb20eKeyInput.GetKey(KeyCode.I)) look.y += 1.0f;
+        if (Tb20eKeyInput.GetKey(KeyCode.K)) look.y -= 1.0f;
+        return look;
     }
 
     /// <summary>
