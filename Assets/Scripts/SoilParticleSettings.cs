@@ -190,6 +190,20 @@ public class SoilParticleSettings : MonoBehaviour
     [Tooltip("バケット内側に粒子を出現させる際の接触点からのオフセット(m)")]
     public float bucketSpawnInset = 0.2f;
 
+    // ---- 掘った時に粒が飛び散らないための生成の工夫（2026-12-21 追加）----
+    // 従来は、掘るたびに同じ点（接触点からバケットの中へ bucketSpawnInset 進んだ点）へ粒を出していたため、
+    // 直前に出した粒と重なって生まれ、重なりを解く押し出しで粒が数 m/s〜20 m/s で弾け、バケットの外へ飛び出していた。
+    [Header("掘った粒の生成（飛び散り防止）")]
+    [Tooltip("true の時、生成位置が他の粒・バケット・地形と重なるなら、バケットの当たり判定の箱の内側で重ならない最寄りの点へずらして生む。" +
+             "false は従来どおり重なりを気にせず同じ点に出す")]
+    public bool spawnAvoidOverlap = true;
+
+    [Tooltip("true の時、生成した粒の初速をバケットの生成位置での速度に合わせる。false は静止（0）で生む")]
+    public bool spawnInheritBucketVelocity = true;
+
+    [Tooltip("粒の Rigidbody.maxDepenetrationVelocity [m/s]。重なりを解く押し出しの最大の速さで、小さいほど重なっても弾けない。0 以下は prefab の既定のまま")]
+    public float rockMaxDepenetrationVelocity = 1.0f;
+
     // ---- 土の硬さ（2026-12-17 追加）----
     // 従来の掘削は、バケットが地形に触れていれば押す力に関係なく 0.01 s ごとに粒 1 個分の体積を削り粒を出す。
     // そのため載せているだけでも掘れ続け、通過点実行の「接地中に動かす」が止まった後の待ち（0.35 s）の間に
@@ -689,6 +703,7 @@ public class SoilParticleSettings : MonoBehaviour
         EnforceMaxActiveParticles();
 
         var rock = Instantiate(rockPrefab);
+        if (spawnAvoidOverlap) point = FindFreeSpawnPoint(point, rock);
         IgnoreCrawlerCollisions(rock);
         IgnoreTrackTerrainForHierarchy(rock);
 
@@ -710,7 +725,246 @@ public class SoilParticleSettings : MonoBehaviour
         }
         rock.GetComponent<MeshFilter>().sharedMesh = mesh_patterns[UnityEngine.Random.Range(0, mesh_patterns.Count)];
 
+        var spawnBody = rock.GetComponent<Rigidbody>();
+        if (spawnBody != null)
+        {
+            // 重なって生まれた時の押し出しの速さを抑える（0 以下は prefab の既定のまま）
+            if (rockMaxDepenetrationVelocity > 0f) spawnBody.maxDepenetrationVelocity = rockMaxDepenetrationVelocity;
+            // バケットが動いている最中に生んでも、粒がバケットの動きに置いていかれて壁へ叩きつけられないよう、初速を合わせる
+            // （バケットから離れた位置では、回転する剛体の延長としての速度が大きくなりすぎるので、箱の中だけ合わせる）
+            if (spawnInheritBucketVelocity && IsInsideAnyBucketBox(point)) spawnBody.velocity = GetBucketPointVelocity(point);
+        }
+
         rocks.Add(rock);
+        if (diagTrackSpawn) DiagBeginSpawnTrack(rock, point);
+    }
+
+    // 重ならない点を探す格子（粒の直径の 1.1 倍の間隔、原点から近い順）。生成のたびに作らないよう 1 回だけ作る。
+    private static Vector3[] spawnSearchOffsets;
+    // 探す範囲の上限（原点からの距離を粒の直径の何倍まで探すか）。これより外はバケットの外へ出やすいので探さない。
+    private const float SpawnSearchMaxDiameters = 3.0f;
+
+    /// <summary>
+    /// 生成位置 desired に粒を置くと他の当たり判定と重なる時、重ならない最寄りの点を返す。
+    /// 重ならない点が、バケットの当たり判定を囲む箱（広げずそのまま）の内側にあることも条件にする（壁の向こうへ出さないため）。
+    /// 見つからなければ desired をそのまま返す（掘った体積と粒の数を合わせるため、粒を出さないことはしない）。
+    /// </summary>
+    private Vector3 FindFreeSpawnPoint(Vector3 desired, GameObject rock)
+    {
+        var sphere = rock.GetComponentInChildren<SphereCollider>();
+        float radius = sphere != null ? sphere.radius * Mathf.Max(rock.transform.lossyScale.x, rock.transform.lossyScale.y, rock.transform.lossyScale.z) : 0.05f;
+        // 判定は少し小さい球で行う（ちょうど接する配置を重なりとみなして探し続けないため）
+        float checkRadius = radius * 0.95f;
+        if (!IsSpawnBlocked(desired, checkRadius, rock)) return desired;
+
+        float spacing = radius * 2.2f;
+        if (spawnSearchOffsets == null || spawnSearchOffsets.Length == 0 || Mathf.Abs(spawnSearchOffsets[1].magnitude - spacing) > 1e-4f)
+        {
+            var list = new List<Vector3>();
+            int n = Mathf.CeilToInt(SpawnSearchMaxDiameters / 1.1f);
+            for (int x = -n; x <= n; x++)
+                for (int y = -n; y <= n; y++)
+                    for (int z = -n; z <= n; z++)
+                    {
+                        var o = new Vector3(x, y, z) * spacing;
+                        if (o.magnitude <= SpawnSearchMaxDiameters * radius * 2f) list.Add(o);
+                    }
+            list.Sort((a, b) => a.sqrMagnitude.CompareTo(b.sqrMagnitude));
+            spawnSearchOffsets = list.ToArray();
+        }
+        for (int i = 1; i < spawnSearchOffsets.Length; i++)
+        {
+            var candidate = desired + spawnSearchOffsets[i];
+            if (!IsInsideAnyBucketBox(candidate)) continue;
+            if (!IsSpawnBlocked(candidate, checkRadius, rock)) return candidate;
+        }
+        return desired;
+    }
+
+    private bool IsSpawnBlocked(Vector3 point, float radius, GameObject self)
+    {
+        foreach (var c in Physics.OverlapSphere(point, radius, ~0, QueryTriggerInteraction.Ignore))
+            if (c != null && !c.transform.IsChildOf(self.transform)) return true;
+        return false;
+    }
+
+    /// <summary>粒の位置が、いずれかのバケットの当たり判定を囲む箱の中にあるか。</summary>
+    private bool IsInsideAnyBucketBox(Vector3 pos)
+    {
+        foreach (var bucket in buckets)
+        {
+            if (bucket == null) continue;
+            var b = GetBucketLocalBounds(bucket);
+            if (b.size != Vector3.zero && b.Contains(bucket.transform.InverseTransformPoint(pos))) return true;
+        }
+        return false;
+    }
+
+    /// <summary>登録したバケット（最初の有効なもの）の、ワールド座標 point での速度。ArticulationBody でなければゼロ。</summary>
+    private Vector3 GetBucketPointVelocity(Vector3 point)
+    {
+        foreach (var bucket in buckets)
+        {
+            if (bucket == null) continue;
+            var ab = bucket.GetComponentInParent<ArticulationBody>();
+            return ab != null ? ab.GetPointVelocity(point) : Vector3.zero;
+        }
+        return Vector3.zero;
+    }
+
+    // ---- 掘削で生まれた粒の生成直後の挙動（診断用。2026-12-21 追加）----
+    // 掘る時に粒が飛び散る原因を数値で特定するための記録。diagTrackSpawn が true の時だけ、粒の生成時に
+    // 「どこで生まれたか・何と重なっていたか」を測り、生成から DiagSpawnTrackSeconds の間、速さと
+    // バケットからの距離を毎物理更新たどる。物理の挙動は変えない。
+    // （バケットの当たり判定を囲む箱 GetBucketLocalBounds は、生成位置の探索（IsInsideAnyBucketBox）にも使う。）
+    [System.NonSerialized] public bool diagTrackSpawn;
+    private const float DiagSpawnTrackSeconds = 1.0f;
+    // バケットの当たり判定の箱（メッシュの箱）をこれだけ広げた外を「バケットの外へ出た」とみなす [m]。粒の半径 0.05 m と縁の丸みの余裕。
+    private const float DiagBucketExitMargin = 0.15f;
+
+    private class SpawnTrack
+    {
+        public GameObject rock; public Rigidbody rb; public double t0; public Vector3 spawnPos;
+        public float maxSpeed, maxSpeedFirst, maxDisp, maxOutsideDist;
+        public bool exited;
+    }
+    private string diagSpawnRockInfo;
+    private readonly List<SpawnTrack> diagSpawnTracks = new List<SpawnTrack>();
+    // 完了した粒の集計
+    [System.NonSerialized] public int diagSpawnDone, diagSpawnExited, diagSpawnOutsideAtSpawn, diagSpawnOverlapAny, diagSpawnOverlapTerrain, diagSpawnOverlapMachine, diagSpawnOverlapRock, diagSpawnTouchedTerrain;
+    [System.NonSerialized] public Vector3 diagSpawnLocalSum;
+    [System.NonSerialized] public float diagSpawnMaxSpeed, diagSpawnMaxSpeedFirst, diagSpawnMaxDisp, diagSpawnMaxOutsideDist, diagSpawnMaxPenetration, diagSpawnBucketSpeedSum, diagSpawnSpeedSum, diagSpawnOverlapSphereDepthSum;
+
+    // バケットの当たり判定すべてを囲む箱（バケットのローカル座標）。最初に必要になった時に 1 回だけ作る。
+    private readonly Dictionary<GameObject, Bounds> bucketLocalBoundsCache = new Dictionary<GameObject, Bounds>();
+
+    private Bounds GetBucketLocalBounds(GameObject bucket)
+    {
+        if (bucketLocalBoundsCache.TryGetValue(bucket, out var cached)) return cached;
+        bool any = false;
+        Bounds box = default;
+        foreach (var c in bucket.GetComponentsInChildren<Collider>(true))
+        {
+            if (c == null || !c.enabled || c.isTrigger) continue;
+            // 当たり判定の局所の箱の 8 角をバケットのローカル座標へ移して囲む（回転した箱の AABB より小さく取れる）
+            Vector3 center, half;
+            if (c is BoxCollider bc) { center = bc.center; half = bc.size * 0.5f; }
+            else if (c is MeshCollider mc && mc.sharedMesh != null) { center = mc.sharedMesh.bounds.center; half = mc.sharedMesh.bounds.extents; }
+            else continue;
+            for (int i = 0; i < 8; i++)
+            {
+                var corner = center + new Vector3((i & 1) == 0 ? -half.x : half.x, (i & 2) == 0 ? -half.y : half.y, (i & 4) == 0 ? -half.z : half.z);
+                var local = bucket.transform.InverseTransformPoint(c.transform.TransformPoint(corner));
+                if (!any) { box = new Bounds(local, Vector3.zero); any = true; }
+                else box.Encapsulate(local);
+            }
+        }
+        if (any) bucketLocalBoundsCache[bucket] = box;
+        return box;
+    }
+
+    /// <summary>粒の位置が、バケットの当たり判定すべてを囲む箱の外にある時、その箱までの距離 [m]。箱の中なら 0。</summary>
+    private float DiagOutsideBucketDistance(Vector3 pos)
+    {
+        float nearest = float.MaxValue;
+        foreach (var bucket in buckets)
+        {
+            if (bucket == null) continue;
+            var b = GetBucketLocalBounds(bucket);
+            if (b.size == Vector3.zero) continue;
+            Vector3 l = bucket.transform.InverseTransformPoint(pos) - b.center;
+            Vector3 sc = bucket.transform.lossyScale;
+            Vector3 d = new Vector3((Mathf.Abs(l.x) - b.extents.x) * Mathf.Abs(sc.x), (Mathf.Abs(l.y) - b.extents.y) * Mathf.Abs(sc.y), (Mathf.Abs(l.z) - b.extents.z) * Mathf.Abs(sc.z));
+            nearest = Mathf.Min(nearest, new Vector3(Mathf.Max(d.x, 0f), Mathf.Max(d.y, 0f), Mathf.Max(d.z, 0f)).magnitude);
+        }
+        return nearest == float.MaxValue ? 0f : nearest;
+    }
+
+    private void DiagBeginSpawnTrack(GameObject rock, Vector3 point)
+    {
+        var tr = new SpawnTrack { rock = rock, rb = rock.GetComponent<Rigidbody>(), t0 = Time.timeAsDouble, spawnPos = point };
+        if (diagSpawnRockInfo == null && tr.rb != null)
+            diagSpawnRockInfo = $"rock mass_kg={tr.rb.mass:0.###} drag={tr.rb.drag} ang_drag={tr.rb.angularDrag} max_depen_mps={tr.rb.maxDepenetrationVelocity:0.##} collision_mode={tr.rb.collisionDetectionMode} interp={tr.rb.interpolation} spawn_vel0_mps={tr.rb.velocity.magnitude:0.###}";
+        // 生成位置の重なり: 粒の球と重なる当たり判定の種類と、いちばん深い食い込み量
+        var sphere = rock.GetComponentInChildren<SphereCollider>();
+        float radius = sphere != null ? sphere.radius * Mathf.Max(rock.transform.lossyScale.x, rock.transform.lossyScale.y, rock.transform.lossyScale.z) : 0.05f;
+        bool terrain = false, machine = false, otherRock = false;
+        float maxPen = 0f;
+        foreach (var c in Physics.OverlapSphere(point, radius, ~0, QueryTriggerInteraction.Ignore))
+        {
+            if (c == null || c.transform.IsChildOf(rock.transform)) continue;
+            if (c.GetComponentInParent<RockObjectDetector>() != null) { otherRock = true; continue; }
+            if (c.gameObject.name == terrainObjectName) terrain = true;
+            else if (c.attachedArticulationBody != null || c.attachedRigidbody != null) machine = true;
+            if (sphere != null && Physics.ComputePenetration(sphere, point, Quaternion.identity, c, c.transform.position, c.transform.rotation, out _, out float dist))
+                maxPen = Mathf.Max(maxPen, dist);
+        }
+        if (terrain || machine || otherRock) diagSpawnOverlapAny++;
+        if (terrain) diagSpawnOverlapTerrain++;
+        if (machine) diagSpawnOverlapMachine++;
+        if (otherRock) diagSpawnOverlapRock++;
+        diagSpawnMaxPenetration = Mathf.Max(diagSpawnMaxPenetration, maxPen);
+        diagSpawnOverlapSphereDepthSum += maxPen;
+        if (DiagOutsideBucketDistance(point) > 0f) diagSpawnOutsideAtSpawn++;
+        foreach (var bucket in buckets) { if (bucket != null) { diagSpawnLocalSum += bucket.transform.InverseTransformPoint(point); break; } }
+        // 生成した時のバケットの速さ（粒が静かに入るには、粒の初速がこれに近いほどよい）
+        foreach (var bucket in buckets)
+        {
+            if (bucket == null) continue;
+            var ab = bucket.GetComponentInParent<ArticulationBody>();
+            diagSpawnBucketSpeedSum += ab != null ? ab.GetPointVelocity(point).magnitude : 0f;
+            break;
+        }
+        diagSpawnTracks.Add(tr);
+    }
+
+    /// <summary>毎物理更新、追跡中の粒の速さ・生成位置からの距離・バケットの外へ出たかを更新し、時間が来たら集計へ移す。</summary>
+    private void DiagUpdateSpawnTracks()
+    {
+        double now = Time.timeAsDouble;
+        for (int i = diagSpawnTracks.Count - 1; i >= 0; i--)
+        {
+            var tr = diagSpawnTracks[i];
+            double age = now - tr.t0;
+            bool alive = tr.rock != null;
+            if (alive && tr.rb != null)
+            {
+                float speed = tr.rb.velocity.magnitude;
+                tr.maxSpeed = Mathf.Max(tr.maxSpeed, speed);
+                if (age <= 0.1) tr.maxSpeedFirst = Mathf.Max(tr.maxSpeedFirst, speed);
+                tr.maxDisp = Mathf.Max(tr.maxDisp, Vector3.Distance(tr.rock.transform.position, tr.spawnPos));
+                float outside = DiagOutsideBucketDistance(tr.rock.transform.position);
+                tr.maxOutsideDist = Mathf.Max(tr.maxOutsideDist, outside);
+                if (outside > DiagBucketExitMargin) tr.exited = true;
+            }
+            if (!alive || age >= DiagSpawnTrackSeconds)
+            {
+                diagSpawnDone++;
+                if (tr.exited) diagSpawnExited++;
+                if (tr.rock != null) { var det = tr.rock.GetComponent<RockObjectDetector>(); if (det != null && det.hasTouchedTerrain) diagSpawnTouchedTerrain++; }
+                diagSpawnMaxSpeed = Mathf.Max(diagSpawnMaxSpeed, tr.maxSpeed);
+                diagSpawnMaxSpeedFirst = Mathf.Max(diagSpawnMaxSpeedFirst, tr.maxSpeedFirst);
+                diagSpawnMaxDisp = Mathf.Max(diagSpawnMaxDisp, tr.maxDisp);
+                diagSpawnMaxOutsideDist = Mathf.Max(diagSpawnMaxOutsideDist, tr.maxOutsideDist);
+                diagSpawnSpeedSum += tr.maxSpeed;
+                diagSpawnTracks.RemoveAt(i);
+            }
+        }
+    }
+
+    /// <summary>生成直後の粒の挙動の要約 1 行。診断用（diagTrackSpawn が true の時だけ中身がある）。</summary>
+    public string DiagSpawnSummary()
+    {
+        var ci = System.Globalization.CultureInfo.InvariantCulture;
+        int n = Mathf.Max(diagSpawnDone, 1);
+        return (diagSpawnRockInfo ?? "rock -") + "\n" + string.Format(ci,
+            "spawn_track tracked={0} exited_1s={1} exit_frac={2:0.###} outside_at_spawn={3} overlap_any={4} overlap_terrain={5} overlap_machine={6} overlap_rock={7} " +
+            "penetration_max_m={8:0.####} penetration_mean_m={9:0.####} bucket_speed_mean_mps={10:0.###} max_speed_first0.1s_mps={11:0.###} max_speed_1s_mps={12:0.###} mean_max_speed_mps={13:0.###} " +
+            "max_disp_from_spawn_m={14:0.###} max_outside_bucket_m={15:0.###} touched_terrain_1s={16} spawn_local_mean=({17:0.###},{18:0.###},{19:0.###})",
+            diagSpawnDone, diagSpawnExited, diagSpawnExited / (float)n, diagSpawnOutsideAtSpawn, diagSpawnOverlapAny, diagSpawnOverlapTerrain, diagSpawnOverlapMachine, diagSpawnOverlapRock,
+            diagSpawnMaxPenetration, diagSpawnOverlapSphereDepthSum / Mathf.Max(diagSpawnDone + diagSpawnTracks.Count, 1), diagSpawnBucketSpeedSum / Mathf.Max(diagSpawnDone + diagSpawnTracks.Count, 1),
+            diagSpawnMaxSpeedFirst, diagSpawnMaxSpeed, diagSpawnSpeedSum / n, diagSpawnMaxDisp, diagSpawnMaxOutsideDist,
+            diagSpawnTouchedTerrain, diagSpawnLocalSum.x / Mathf.Max(diagSpawnDone + diagSpawnTracks.Count, 1), diagSpawnLocalSum.y / Mathf.Max(diagSpawnDone + diagSpawnTracks.Count, 1), diagSpawnLocalSum.z / Mathf.Max(diagSpawnDone + diagSpawnTracks.Count, 1));
     }
 
     /// <summary>診断試験用。通常の CreateRock と全く同じ経路で粒を 1 個生成して返す。</summary>
@@ -2774,6 +3028,7 @@ public class SoilParticleSettings : MonoBehaviour
         if (!enable)
             return;
 
+        if (diagTrackSpawn) DiagUpdateSpawnTracks();
         UpdateStickForce();
         UpdateMachineSettled();
         if (diagRecordWait) DiagAccumulateWait();

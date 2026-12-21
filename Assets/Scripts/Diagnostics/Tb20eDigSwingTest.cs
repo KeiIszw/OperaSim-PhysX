@@ -58,6 +58,8 @@
 //   "_notrackterrain" 履帯専用 TerrainCollider（separateTrackTerrain）を切り、単一地形で比べる。
 //   "_ttquiet"      履帯用地形の同期を、走行開始時のみではなく静止後の自動コピーも有効にして比べる。
 //   "_digdrive"     掘削・ブーム上げ後に旋回せず前進して掘った穴へ乗り入れ、走行開始時の同期と段差通過を測る。
+//   "_spawnold"     粒の生成の工夫（重ならない位置・初速・押し出し速さの抑制）を切り、変更前の生成に戻す（比較用）。
+//   "_nofree" "_noinherit" "_depen<m/s>"  上の生成の工夫を個別に切る（飛び散りの切り分け用）。
 //   "_var<n>"       最初の待ち時間を n × 0.1 s 延ばす。物理は同じ入力なら毎回同じ結果になる
 //                   （2026-12-16 に同じラベル 2 回で全く同じ値を確認）ので、同じ条件の独立な試行の代わりに
 //                   操作の始まりをずらし、土の地形同期（1 s 周期）や粒の生成との位相を変えて、粒の落ち方の
@@ -305,6 +307,19 @@ public class Tb20eDigSwingTest : MonoBehaviour
             AttachContactLogger(chassis.gameObject);
         }
         soilSettings = FindObjectOfType<SoilParticleSettings>();
+        if (soilSettings != null) soilSettings.diagTrackSpawn = true; // 生成直後の粒の挙動を測る（物理は変えない）
+        // "_spawnold": 粒の生成の工夫（重ならない位置・初速・押し出し速さの抑制）を切って、変更前の生成に戻す（比較用）
+        if (soilSettings != null && label.Contains("_spawnold"))
+        {
+            soilSettings.spawnAvoidOverlap = false;
+            soilSettings.spawnInheritBucketVelocity = false;
+            soilSettings.rockMaxDepenetrationVelocity = 0f;
+        }
+        // 個別に切る（飛び散りの切り分け用）: "_nofree" 重ならない位置を探さない、"_noinherit" 初速をバケットに合わせない、"_depen<m/s>" 押し出しの最大の速さ
+        if (soilSettings != null && label.Contains("_nofree")) soilSettings.spawnAvoidOverlap = false;
+        if (soilSettings != null && label.Contains("_noinherit")) soilSettings.spawnInheritBucketVelocity = false;
+        var depenMatch = Regex.Match(label, @"_depen(\d+(?:\.\d+)?)");
+        if (soilSettings != null && depenMatch.Success) soilSettings.rockMaxDepenetrationVelocity = float.Parse(depenMatch.Groups[1].Value, CultureInfo.InvariantCulture);
         soilTimeElapsed = typeof(SoilParticleSettings).GetField("timeElapsed", BindingFlags.NonPublic | BindingFlags.Instance);
         soilRocks = typeof(SoilParticleSettings).GetField("rocks", BindingFlags.NonPublic | BindingFlags.Instance);
 
@@ -327,11 +342,18 @@ public class Tb20eDigSwingTest : MonoBehaviour
     // 50 ms を超えるフレームの数は、2026-12-18 に粒数（particleVolumeMultiplier・maxActiveParticles）を決めた時の基準と同じ見方。
     const float FrameRecordSkipSeconds = 2.0f;
     float frameRecordStart = float.PositiveInfinity;
+    readonly System.Collections.Generic.List<string> slowFrames = new System.Collections.Generic.List<string>();
     readonly System.Collections.Generic.List<float> frameMs = new System.Collections.Generic.List<float>();
 
     void Update()
     {
-        if (Time.realtimeSinceStartup >= frameRecordStart) frameMs.Add(Time.unscaledDeltaTime * 1000f);
+        if (Time.realtimeSinceStartup >= frameRecordStart)
+        {
+            float ms = Time.unscaledDeltaTime * 1000f;
+            frameMs.Add(ms);
+            // 50 ms を超えたフレームは、その時刻と段階を残す（何の処理で重くなったかの手がかり）
+            if (ms > 50f) slowFrames.Add($"t={Time.time - startTime:0.00}s {ms:0}ms {phase}");
+        }
     }
 
     /// <summary>フレーム時間の要約 1 行（平均・99 パーセンタイル・最大 [ms]、33 ms 超・50 ms 超の回数）。</summary>
@@ -342,7 +364,8 @@ public class Tb20eDigSwingTest : MonoBehaviour
         sorted.Sort();
         float sum = 0f; int over33 = 0, over50 = 0;
         foreach (float m in sorted) { sum += m; if (m > 33.4f) over33++; if (m > 50f) over50++; }
-        return $"frame_time frames={sorted.Count} mean_ms={F(sum / sorted.Count)} p99_ms={F(sorted[Mathf.Min(sorted.Count - 1, (int)(sorted.Count * 0.99f))])} max_ms={F(sorted[sorted.Count - 1])} over33ms={over33} over50ms={over50}";
+        return $"frame_time frames={sorted.Count} mean_ms={F(sum / sorted.Count)} p99_ms={F(sorted[Mathf.Min(sorted.Count - 1, (int)(sorted.Count * 0.99f))])} max_ms={F(sorted[sorted.Count - 1])} over33ms={over33} over50ms={over50}"
+               + (slowFrames.Count > 0 ? "\nslow_frames " + string.Join(" | ", slowFrames) : "");
     }
 
     /// <summary>粒が地形へ戻らず待っていた時間の内訳 1〜2 行（粒の存在時間の合計に対する % 付き）。</summary>
@@ -807,6 +830,8 @@ public class Tb20eDigSwingTest : MonoBehaviour
             summary.AppendLine($"soil hardness={soilSettings.hardnessPreset} threshold_N={F(soilSettings.EffectiveDigThresholdN)} rate_m3_per_Ns={soilSettings.EffectiveDigVolumeRate.ToString("G4", CultureInfo.InvariantCulture)} " +
                                $"dig_events={soilSettings.diagDigEvents} rocks_spawned={soilSettings.diagRocksSpawned} removed_m3={F(soilSettings.diagRemovedVolume)} " +
                                $"contact_calls={soilSettings.diagContactCalls} max_contact_force_N={F(soilSettings.diagMaxContactForceN)} below_threshold_calls={soilSettings.diagBelowThresholdCalls}");
+        if (soilSettings != null)
+            summary.AppendLine(soilSettings.DiagSpawnSummary());
         if (soilSettings != null)
             summary.AppendLine(soilSettings.DiagTrackTerrainSummary());
         if (soilSettings != null)

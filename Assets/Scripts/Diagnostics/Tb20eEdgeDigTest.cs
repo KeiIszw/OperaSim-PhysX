@@ -18,6 +18,7 @@
 // ラベルで足せる指定:
 //   "_legacy"     requireEdgeEntry を false にする（従来の掘削。比較用）。
 //   "_p<kPa>"     edgePenetrationPressureKPa をこの値にする。例: "_p300"。
+//   "_spawnold"   粒の生成の工夫（重ならない位置・初速・押し出し速さの抑制）をすべて切る。"_nofree" "_noinherit" "_depen<m/s>" は個別（飛び散りの切り分け用）。
 //   "_lever<%>"   ブーム下げのレバー量 [%]（絶対値、0 も可）。既定 100。
 //   "_contact"    押し付け前に地面近く（ApproachAboveGroundM 以下）までブーム下げ -100% で接近してから、
 //                 指定レバー（_lever）で PressSeconds だけ押し付ける（低レバーでも接地後を比較するため）。
@@ -71,6 +72,9 @@ public class Tb20eEdgeDigTest : MonoBehaviour
     StringBuilder csv;
     // 押し付け段の開始時の値（掘削の回数・体積は、押し付け段の間の増分を数える）
     int digAtPress = -1;
+    // 押し付け段だけの値（傾き上限で早く終わることがあるので、掘れる速さは実際に押した時間で割る。release 段の掘削は含めない）
+    float pressStartT = -1f, pressEndT = -1f, removedAtPressEnd;
+    int digAtPressEnd = -1;
     float removedAtPress, cutYAtPress, tipMinAboveGround = float.MaxValue, maxTilt;
     float maxFilteredForceN, maxContactForceRawN;
 
@@ -81,9 +85,17 @@ public class Tb20eEdgeDigTest : MonoBehaviour
         tip = FindDeep(controller.transform, "Tip");
         soil = FindObjectOfType<SoilParticleSettings>();
         probe = new Tb20eBalanceProbe(controller);
+        // 掘って生まれた粒の生成位置・重なり・生成直後の速さとバケットからの飛び出しを測る（物理は変えない）
+        soil.diagTrackSpawn = true;
         backMode = label.Contains("_back");
         contactMode = label.Contains("_contact");
         if (label.Contains("_legacy")) soil.requireEdgeEntry = false;
+        // 生成の工夫を個別に切って、飛び散りの原因を切り分ける（診断用）
+        if (label.Contains("_spawnold")) { soil.spawnAvoidOverlap = false; soil.spawnInheritBucketVelocity = false; soil.rockMaxDepenetrationVelocity = 0f; }
+        if (label.Contains("_nofree")) soil.spawnAvoidOverlap = false;
+        if (label.Contains("_noinherit")) soil.spawnInheritBucketVelocity = false;
+        var dm = Regex.Match(label, @"_depen(\d+(?:\.\d+)?)");
+        if (dm.Success) soil.rockMaxDepenetrationVelocity = float.Parse(dm.Groups[1].Value, CultureInfo.InvariantCulture);
         var pm = Regex.Match(label, @"_p(\d+(?:\.\d+)?)");
         if (pm.Success) soil.edgePenetrationPressureKPa = float.Parse(pm.Groups[1].Value, CultureInfo.InvariantCulture);
         var lm = Regex.Match(label, @"_lever(\d+(?:\.\d+)?)");
@@ -92,6 +104,38 @@ public class Tb20eEdgeDigTest : MonoBehaviour
         csv = new StringBuilder("t,phase,boom_lever,arm_lever,bucket_lever,cut_y,tip_above_ground_m,reach_m,tilt_deg," +
                                 "dig_events,removed_m3,edge_max_kpa,rej_not_edge,rej_angle,rej_pressure,accepted,filtered_force_N\n");
         Debug.Log($"Tb20eEdgeDigTest[{label}]: start requireEdgeEntry={soil.requireEdgeEntry} p={soil.edgePenetrationPressureKPa} kPa");
+    }
+
+    // フレーム処理時間（描画ありのバッチで、掘削・粒の数が重さに響かないかを見る）。Play 開始直後の初期化の長いフレームは除く。
+    readonly System.Collections.Generic.List<float> frameMs = new System.Collections.Generic.List<float>();
+
+    void Update()
+    {
+        if (csv != null && Time.time - startTime >= 2.0f)
+        {
+            float ms = Time.unscaledDeltaTime * 1000f;
+            frameMs.Add(ms);
+            // 50 ms を超えたフレームは、その時の段階・粒の生成数・掘削回数を残す（重くなった原因の手がかり）
+            if (ms > 50f) slowFrames.Add($"t={F(Time.time - startTime)}s {ms:0}ms phase={phase} rocks_spawned={soil.diagRocksSpawned} dig_events={soil.diagDigEvents}");
+        }
+    }
+
+    readonly System.Collections.Generic.List<string> slowFrames = new System.Collections.Generic.List<string>();
+
+    string FrameTimeReport()
+    {
+        if (frameMs.Count == 0) return "frame_time frames=0";
+        var sorted = new System.Collections.Generic.List<float>(frameMs);
+        sorted.Sort();
+        float sum = 0f; int over33 = 0, over50 = 0;
+        foreach (float m in sorted) { sum += m; if (m > 33.4f) over33++; if (m > 50f) over50++; }
+        string slow = slowFrames.Count > 0 ? "\nslow_frames " + string.Join(" | ", slowFrames) : "";
+        return slow == "" ? FrameTimeLine(sorted, sum, over33, over50) : FrameTimeLine(sorted, sum, over33, over50) + slow;
+    }
+
+    string FrameTimeLine(System.Collections.Generic.List<float> sorted, float sum, int over33, int over50)
+    {
+        return $"frame_time frames={sorted.Count} mean_ms={F(sum / sorted.Count)} p99_ms={F(sorted[Mathf.Min(sorted.Count - 1, (int)(sorted.Count * 0.99f))])} max_ms={F(sorted[sorted.Count - 1])} over33ms={over33} over50ms={over50}";
     }
 
     void FixedUpdate()
@@ -169,7 +213,12 @@ public class Tb20eEdgeDigTest : MonoBehaviour
         csv.AppendLine();
     }
 
-    void Next(string name, float t) { phase = name; phaseStart = t; }
+    void Next(string name, float t)
+    {
+        if (name == "press") pressStartT = t;
+        if (phase == "press" && name == "release") { pressEndT = t; digAtPressEnd = soil.diagDigEvents; removedAtPressEnd = soil.diagRemovedVolume; }
+        phase = name; phaseStart = t;
+    }
 
     float HorizontalReach()
     {
@@ -203,6 +252,12 @@ public class Tb20eEdgeDigTest : MonoBehaviour
                            $"rej_pressure={I(soil.diagEdgeRejectPressure)} accepted={I(soil.diagEdgeAccepted)}");
         summary.AppendLine($"soil_preset={soil.hardnessPreset} dig_threshold_N={F(soil.EffectiveDigThresholdN)} dig_volume_rate={soil.EffectiveDigVolumeRate.ToString("G4", CultureInfo.InvariantCulture)} " +
                            $"filtered_force_max_N={F(maxFilteredForceN)} raw_force_max_N={F(maxContactForceRawN)} contact_mode={contactMode}");
+        float pressActual = pressEndT >= 0f && pressStartT >= 0f ? pressEndT - pressStartT : float.NaN;
+        float pressRemoved = digAtPressEnd >= 0 ? removedAtPressEnd - removedAtPress : float.NaN;
+        summary.AppendLine($"press_only actual_s={F(pressActual)} dig_events={I(digAtPressEnd >= 0 ? digAtPressEnd - digAtPress : -1)} removed_m3={F(pressRemoved)} rate_m3ps={F(pressRemoved / pressActual)}");
+        summary.AppendLine($"spawned rocks_spawned={I(soil.diagRocksSpawned)} dig_events_total={I(soil.diagDigEvents)} removed_total_m3={F(soil.diagRemovedVolume)}");
+        summary.AppendLine(soil.DiagSpawnSummary());
+        summary.AppendLine(FrameTimeReport());
         File.WriteAllText(Path.Combine(BridgeDir, $"edge_dig_{label}.summary.txt"), summary.ToString());
         File.WriteAllText(Path.Combine(BridgeDir, "push_test_done"), label);
         Debug.Log("Tb20eEdgeDigTest:\n" + summary);
