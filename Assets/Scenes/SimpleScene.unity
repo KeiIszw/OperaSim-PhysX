@@ -8060,7 +8060,8 @@ MonoBehaviour:
   particleVolumeMultiplier: 4
   maxActiveParticles: 40
   deferDepositWhileMachineMoves: 1
-  deferredDepositSettleSeconds: 3
+  deferredDepositSettleSeconds: 1
+  settleCheckSwingAndTravelOnly: 1
   rockPrefab: {fileID: 1796672309}
 --- !u!114 &1392124487
 MonoBehaviour:

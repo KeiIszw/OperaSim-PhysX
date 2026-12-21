@@ -209,6 +209,14 @@ public class SoilParticleSettings : MonoBehaviour
     [Tooltip("機体が静止してから、残していた粒を地形へ戻し始めるまでの時間(s)")]
     public float deferredDepositSettleSeconds = 3.0f;
 
+    // 2026-12-21 追加: 静止の判定に作業機（ブーム・アーム・バケット・ブレード）を含めると、掘っている間は
+    // ずっと「動いている」ことになり、こぼれた土が操作を止めて deferredDepositSettleSeconds たつまで地形へ戻らなかった。
+    // 粒を戻す時の衝撃は、地形の当たり判定が作り直されて履帯との接触が変わることで起きる（2026-12-17 の調査）ので、
+    // 車体（下部走行体）と上部旋回体の動き（走行・旋回、押し付けで車体が浮く動き）だけで判定できるようにする。
+    [Tooltip("true の時、静止の判定に車体（Rigidbody）と上部旋回体（旋回軸とその根元側の ArticulationBody）だけを使い、" +
+             "ブーム・アーム・バケット・ブレードの動きでは粒を保留しない。false は従来どおり機体全体で判定する")]
+    public bool settleCheckSwingAndTravelOnly = false;
+
     // ModifyTerrain の呼び出し元別の記録（診断用）。1 行 = 1 回: 時刻, 呼び出し元, 位置 x/z, 機体中心からの水平距離, 機体の下か
     [System.NonSerialized] public readonly System.Text.StringBuilder diagModifyLog = new System.Text.StringBuilder();
     [System.NonSerialized] public bool diagRecordModify;
@@ -251,7 +259,11 @@ public class SoilParticleSettings : MonoBehaviour
     private List<Mesh> mesh_patterns;
     private double last_created_time = 0.0;
     // 移動中に間引かれた／地形下へ抜けた粒の「後で地形へ戻すべき体積」を保持するキュー。
-    private readonly List<(Vector3 pos, float volume)> pendingDeposits = new List<(Vector3 pos, float volume)>();
+    private readonly List<(Vector3 pos, float volume, double created)> pendingDeposits = new List<(Vector3 pos, float volume, double created)>();
+    // 粒を地形へ戻すまでにかかった時間（粒の生成から戻すまで）の診断。試験が要約に書く。
+    [System.NonSerialized] public int diagDepositCount;
+    [System.NonSerialized] public double diagDepositAgeSum;
+    [System.NonSerialized] public float diagDepositAgeMax;
     private bool terrainHeightmapDirty = false;
     private float depositGraceRemainingSeconds = 0.0f;
     private int consecutiveMovingSteps = 0;
@@ -297,6 +309,23 @@ public class SoilParticleSettings : MonoBehaviour
         }
 
         tiler = GetComponent<TerrainTiler>();
+
+        // Play 中の掘削・粒の戻しで、地形のアセット（TerrainData）そのものを書き換えないよう複製に差し替える。
+        // 終了時（OnApplicationQuit）に元の高さへ戻す処理はあるが、Play 中や終了時にエディタがアセットを保存すると
+        // 掘った地形がアセットに残り、次の Play も掘った後の地面から始まっていた（2026-12-21 に GUI で確認）。
+        // TerrainTiler がある場合はタイル側が地形を管理するので触らない。
+        if (tiler == null)
+        {
+            var terrain = GetComponent<Terrain>();
+            if (terrain != null && terrain.terrainData != null)
+            {
+                var runtimeData = Instantiate(terrain.terrainData);
+                runtimeData.name = terrain.terrainData.name + " (runtime)";
+                terrain.terrainData = runtimeData;
+                var terrainCollider = GetComponent<TerrainCollider>();
+                if (terrainCollider != null) terrainCollider.terrainData = runtimeData;
+            }
+        }
 
         cs = Instantiate(Resources.Load<ComputeShader>("Thermal"));
         if (cs == null)
@@ -799,10 +828,39 @@ public class SoilParticleSettings : MonoBehaviour
         float keepDist = Mathf.Max(0.0f, bucketKeepDistance);
         foreach (var bucket in buckets)
         {
-            if (bucket != null && Vector3.Distance(bucket.transform.position, pos) < keepDist)
+            if (bucket == null) continue;
+            if (Vector3.Distance(bucket.transform.position, pos) < keepDist)
+                return true;
+            if (settleCheckSwingAndTravelOnly && IsInsideBucketBounds(bucket, pos))
                 return true;
         }
         return false;
+    }
+
+    // バケットの当たり判定を囲む箱を水平にこれだけ広げて、その真上・真下の粒を地形へ戻さない [m]。
+    private const float BucketBoundsMargin = 0.3f;
+
+    /// <summary>
+    /// 粒が、バケットの当たり判定（バケット自身と、その親の ArticulationBody 配下の Collider）を囲む箱の
+    /// 真上・真下（水平に BucketBoundsMargin 広げた範囲、高さは問わない）にあるか。
+    /// settleCheckSwingAndTravelOnly の時は、ブームやアームを動かしている間も粒を地形へ戻す。掘った穴にこぼれた粒を
+    /// バケットの真下でまとめて地形へ戻すと、穴の底が一度に盛り上がってバケットに食い込み、機体が跳ねた
+    /// （2026-12-21 の _digswing_cycles2_var0、ブーム上げ中に 27 粒を一度に戻した時）。バケットがその場所を離れるまで粒のまま残す。
+    /// </summary>
+    private static bool IsInsideBucketBounds(GameObject bucket, Vector3 pos)
+    {
+        var root = bucket.transform.parent != null ? bucket.transform.parent : bucket.transform;
+        bool any = false;
+        Bounds b = default;
+        foreach (var c in root.GetComponentsInChildren<Collider>())
+        {
+            if (!c.enabled || c.isTrigger) continue;
+            if (!any) { b = c.bounds; any = true; }
+            else b.Encapsulate(c.bounds);
+        }
+        if (!any) return false;
+        return pos.x >= b.min.x - BucketBoundsMargin && pos.x <= b.max.x + BucketBoundsMargin
+            && pos.z >= b.min.z - BucketBoundsMargin && pos.z <= b.max.z + BucketBoundsMargin;
     }
 
     /// <summary>指定座標の地表ワールド Y を取得する。</summary>
@@ -868,13 +926,14 @@ public class SoilParticleSettings : MonoBehaviour
         }
         if (deferDepositWhileMachineMoves && !IsMachineSettled())
         {
-            pendingDeposits.Add((pos, particle_volume));
+            pendingDeposits.Add((pos, particle_volume, RockCreatedTime(rock)));
             Destroy(rock);
             rocks.Remove(rock);
             return;
         }
         DiagLogModify(caller, pos);
         ModifyTerrain(pos, particle_volume);
+        RecordDepositAge(RockCreatedTime(rock));
         depositGraceRemainingSeconds = PostDepositGraceSeconds;
         Destroy(rock);
         rocks.Remove(rock);
@@ -901,6 +960,7 @@ public class SoilParticleSettings : MonoBehaviour
                     continue;
                 DiagLogModify("deposit_pending", item.pos);
                 ModifyTerrain(item.pos, item.volume);
+                RecordDepositAge(item.created);
                 depositGraceRemainingSeconds = PostDepositGraceSeconds;
             }
             pendingDeposits.Clear();
@@ -937,6 +997,7 @@ public class SoilParticleSettings : MonoBehaviour
                 }
                 DiagLogModify("deposit", rock.transform.position);
                 ModifyTerrain(rock.transform.position, particle_volume);
+                RecordDepositAge(RockCreatedTime(rock));
                 depositGraceRemainingSeconds = PostDepositGraceSeconds;
                 Destroy(rock);
                 rocks.RemoveAt(i);
@@ -1013,9 +1074,26 @@ public class SoilParticleSettings : MonoBehaviour
         }
         DiagLogModify("deposit", rock.transform.position);
         ModifyTerrain(rock.transform.position, particle_volume);
+        RecordDepositAge(RockCreatedTime(rock));
         depositGraceRemainingSeconds = PostDepositGraceSeconds;
         Destroy(rock);
         rocks.Remove(rock);
+    }
+
+    /// <summary>粒の生成時刻 [s]。RockObjectDetector がない時は今の時刻（経過 0 として数える）。</summary>
+    private static double RockCreatedTime(GameObject rock)
+    {
+        var det = rock != null ? rock.GetComponent<RockObjectDetector>() : null;
+        return det != null ? det.timecreated : Time.timeAsDouble;
+    }
+
+    /// <summary>粒を地形へ戻した時に、生成からの経過時間を診断用に足す。</summary>
+    private void RecordDepositAge(double created)
+    {
+        float age = (float)(Time.timeAsDouble - created);
+        diagDepositCount++;
+        diagDepositAgeSum += age;
+        diagDepositAgeMax = Mathf.Max(diagDepositAgeMax, age);
     }
 
     private readonly List<ArticulationBody> machineBodies = new List<ArticulationBody>();
@@ -1049,6 +1127,20 @@ public class SoilParticleSettings : MonoBehaviour
         machineRigidbodies.Clear();
         foreach (var tracks in FindObjectsOfType<Tb20eCrawlerTracks>(true))
         {
+            if (settleCheckSwingAndTravelOnly)
+            {
+                // 車体の Rigidbody と、旋回軸（上部旋回体）からその根元までの ArticulationBody だけを集める。
+                var rb = tracks.GetComponent<Rigidbody>();
+                if (rb != null && !machineRigidbodies.Contains(rb)) machineRigidbodies.Add(rb);
+                var lever = tracks.GetComponent<Tb20eLeverController>();
+                var upper = lever != null && lever.swing != null ? lever.swing.targetArticulationBody : null;
+                for (var t = upper != null ? upper.transform : null; t != null; t = t.parent)
+                {
+                    var ab = t.GetComponent<ArticulationBody>();
+                    if (ab != null && !machineBodies.Contains(ab)) machineBodies.Add(ab);
+                }
+                continue;
+            }
             // 車体は Rigidbody（旋回体・アームは ArticulationBody）なので両方を集める。土の粒の Rigidbody は除く。
             var top = tracks.transform.root;
             foreach (var ab in top.GetComponentsInChildren<ArticulationBody>(true))
