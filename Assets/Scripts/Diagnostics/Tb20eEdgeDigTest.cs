@@ -18,7 +18,10 @@
 // ラベルで足せる指定:
 //   "_legacy"     requireEdgeEntry を false にする（従来の掘削。比較用）。
 //   "_p<kPa>"     edgePenetrationPressureKPa をこの値にする。例: "_p300"。
-//   "_lever<%>"   ブーム下げのレバー量 [%]（絶対値）。既定 100。
+//   "_lever<%>"   ブーム下げのレバー量 [%]（絶対値、0 も可）。既定 100。
+//   "_contact"    押し付け前に地面近く（ApproachAboveGroundM 以下）までブーム下げ -100% で接近してから、
+//                 指定レバー（_lever）で PressSeconds だけ押し付ける（低レバーでも接地後を比較するため）。
+//   "_touch"      "_contact" の接近段を、地面に最初に接触するまで（soil.diagContactCalls > 0）続ける（lever0 の接地確認用）。
 // 出力: <一時フォルダ>/tb20e_unity_bridge/edge_dig_<ラベル>.csv（物理更新ごと）と edge_dig_<ラベル>.summary.txt。
 //       終了時に push_test_done を書き、バッチモードならエディタを終了する。
 // 注意: ROS の通信は使わない。Tb20eLeverController の内部フィールドへ直接レバー量を入れる。
@@ -40,6 +43,9 @@ public class Tb20eEdgeDigTest : MonoBehaviour
     // 刃先の向き（Tip の −Y）の上下成分の目標。背面を下にするには刃先が上を向けばよく、刃先から入るには下を向ける。
     const float BackCutUp = 0.3f;
     const float TipCutDown = 0.7f;
+    const float ApproachMaxSeconds = 6.0f;
+    // "_contact" で接近段を終える地面からの高さ [m]。低速レバーでも数秒以内に接触させるための距離。
+    const float ApproachAboveGroundM = 0.12f;
     const float PressSeconds = 5.0f;
     const float MaxPressTiltDeg = 6.0f;
     // 刃先の向きを保つバケットのレバーのゲイン [%/(上下成分 1)]。上下成分が 0.1 ずれると 30%。
@@ -58,6 +64,7 @@ public class Tb20eEdgeDigTest : MonoBehaviour
     SoilParticleSettings soil;
     Tb20eBalanceProbe probe;
     bool backMode;
+    bool contactMode;
     float boomDownLever = BoomDownLever;
     string phase = "settle";
     float phaseStart, startTime;
@@ -65,6 +72,7 @@ public class Tb20eEdgeDigTest : MonoBehaviour
     // 押し付け段の開始時の値（掘削の回数・体積は、押し付け段の間の増分を数える）
     int digAtPress = -1;
     float removedAtPress, cutYAtPress, tipMinAboveGround = float.MaxValue, maxTilt;
+    float maxFilteredForceN, maxContactForceRawN;
 
     void Start()
     {
@@ -74,6 +82,7 @@ public class Tb20eEdgeDigTest : MonoBehaviour
         soil = FindObjectOfType<SoilParticleSettings>();
         probe = new Tb20eBalanceProbe(controller);
         backMode = label.Contains("_back");
+        contactMode = label.Contains("_contact");
         if (label.Contains("_legacy")) soil.requireEdgeEntry = false;
         var pm = Regex.Match(label, @"_p(\d+(?:\.\d+)?)");
         if (pm.Success) soil.edgePenetrationPressureKPa = float.Parse(pm.Groups[1].Value, CultureInfo.InvariantCulture);
@@ -81,7 +90,7 @@ public class Tb20eEdgeDigTest : MonoBehaviour
         if (lm.Success) boomDownLever = -Mathf.Abs(float.Parse(lm.Groups[1].Value, CultureInfo.InvariantCulture));
         startTime = Time.time;
         csv = new StringBuilder("t,phase,boom_lever,arm_lever,bucket_lever,cut_y,tip_above_ground_m,reach_m,tilt_deg," +
-                                "dig_events,removed_m3,edge_max_kpa,rej_not_edge,rej_angle,rej_pressure,accepted\n");
+                                "dig_events,removed_m3,edge_max_kpa,rej_not_edge,rej_angle,rej_pressure,accepted,filtered_force_N\n");
         Debug.Log($"Tb20eEdgeDigTest[{label}]: start requireEdgeEntry={soil.requireEdgeEntry} p={soil.edgePenetrationPressureKPa} kPa");
     }
 
@@ -105,6 +114,25 @@ public class Tb20eEdgeDigTest : MonoBehaviour
                 bucketLever = backMode ? BucketCurlLever : -BucketCurlLever;
                 if ((backMode ? cutY >= BackCutUp : cutY <= -TipCutDown) || inPhase >= OrientMaxSeconds)
                 {
+                    if (contactMode)
+                    {
+                        Next("approach", t);
+                    }
+                    else
+                    {
+                        Next("press", t);
+                        digAtPress = soil.diagDigEvents;
+                        removedAtPress = soil.diagRemovedVolume;
+                        cutYAtPress = cutY;
+                    }
+                }
+                break;
+            case "approach":
+                // 地面のすぐ上まで -100% で下ろしてから、指定レバー（_lever）で press 段へ入る。
+                boomLever = BoomDownLever;
+                bucketLever = Mathf.Clamp(OrientGain * ((backMode ? BackCutUp : -TipCutDown) - cutY), -100f, 100f);
+                if ((label.Contains("_touch") ? soil.diagContactCalls > 0 : tip.position.y - GroundY(tip.position) <= ApproachAboveGroundM) || inPhase >= ApproachMaxSeconds)
+                {
                     Next("press", t);
                     digAtPress = soil.diagDigEvents;
                     removedAtPress = soil.diagRemovedVolume;
@@ -127,14 +155,17 @@ public class Tb20eEdgeDigTest : MonoBehaviour
         SetLever(controller.swing, 0);
 
         float tipAbove = tip.position.y - GroundY(tip.position);
+        float filteredForceN = soil.DiagFilteredForceNow();
         if (phase == "press" || phase == "release")
         {
             tipMinAboveGround = Mathf.Min(tipMinAboveGround, tipAbove);
             maxTilt = Mathf.Max(maxTilt, probe.TiltFromStartDeg());
+            maxFilteredForceN = Mathf.Max(maxFilteredForceN, filteredForceN);
+            maxContactForceRawN = Mathf.Max(maxContactForceRawN, soil.diagMaxContactForceN);
         }
         csv.Append(string.Join(",", F(t), phase, F(boomLever), F(armLever), F(bucketLever), F(cutY), F(tipAbove), F(HorizontalReach()),
             F(probe.TiltFromStartDeg()), I(soil.diagDigEvents), F(soil.diagRemovedVolume), F(soil.diagMaxEdgePressureKPa),
-            I(soil.diagEdgeRejectNotEdge), I(soil.diagEdgeRejectAngle), I(soil.diagEdgeRejectPressure), I(soil.diagEdgeAccepted)));
+            I(soil.diagEdgeRejectNotEdge), I(soil.diagEdgeRejectAngle), I(soil.diagEdgeRejectPressure), I(soil.diagEdgeAccepted), F(filteredForceN)));
         csv.AppendLine();
     }
 
@@ -170,6 +201,8 @@ public class Tb20eEdgeDigTest : MonoBehaviour
                            $"press_removed_m3={F(soil.diagRemovedVolume - removedAtPress)} tip_min_above_ground_m={F(tipMinAboveGround)} tilt_max_deg={F(maxTilt)}");
         summary.AppendLine($"edge_max_kpa={F(soil.diagMaxEdgePressureKPa)} rej_not_edge={I(soil.diagEdgeRejectNotEdge)} rej_angle={I(soil.diagEdgeRejectAngle)} " +
                            $"rej_pressure={I(soil.diagEdgeRejectPressure)} accepted={I(soil.diagEdgeAccepted)}");
+        summary.AppendLine($"soil_preset={soil.hardnessPreset} dig_threshold_N={F(soil.EffectiveDigThresholdN)} dig_volume_rate={soil.EffectiveDigVolumeRate.ToString("G4", CultureInfo.InvariantCulture)} " +
+                           $"filtered_force_max_N={F(maxFilteredForceN)} raw_force_max_N={F(maxContactForceRawN)} contact_mode={contactMode}");
         File.WriteAllText(Path.Combine(BridgeDir, $"edge_dig_{label}.summary.txt"), summary.ToString());
         File.WriteAllText(Path.Combine(BridgeDir, "push_test_done"), label);
         Debug.Log("Tb20eEdgeDigTest:\n" + summary);
