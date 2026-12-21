@@ -8061,6 +8061,13 @@ MonoBehaviour:
   maxActiveParticles: 40
   deferDepositWhileMachineMoves: 1
   deferredDepositSettleSeconds: 1
+  paintModifiedTerrain: 1
+  dugSoilBaseTexture: {fileID: 2800000, guid: f7dd726c93b8f17418ea3be3f6768909, type: 3}
+  dugSoilTint: {r: 0.62, g: 0.48, b: 0.34, a: 1}
+  dugSoilTileSize: {x: 2, y: 2}
+  dugSoilBrushRadiusCells: 1.2
+  dugSoilFadeCells: 1.8
+  dugSoilMaxWeight: 1
   settleCheckSwingAndTravelOnly: 1
   rockPrefab: {fileID: 1796672309}
 --- !u!114 &1392124487
