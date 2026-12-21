@@ -545,6 +545,10 @@ public class SoilParticleSettings : MonoBehaviour
     [System.NonSerialized] public bool diagRecordContacts;
     [System.NonSerialized] public int diagDigEvents, diagRocksSpawned, diagContactCalls, diagBelowThresholdCalls;
     [System.NonSerialized] public float diagMaxContactForceN, diagRemovedVolume;
+
+    // 体積の収支（診断用）。ModifyTerrain へ渡した量の合計と、地形へ戻さず消した粒の体積 [m³]。
+    // 「掘った分だけ戻る」ことを、地形の体積変化（DiagTerrainVolumeChange）と並べて確かめるために使う。
+    [System.NonSerialized] public float diagDigRequestedM3, diagDepositRequestedM3, diagDiscardedUnderBodyM3;
     private readonly System.Text.StringBuilder diagContactLog = new System.Text.StringBuilder("t,kind,force_this_N,force_sum_N,contacts,removed_m3,pending_m3,x,y,z,force_filt_N\n");
 
     /// <summary>診断の接触記録を CSV へ書く。diagRecordContacts が false の時は何もしない。</summary>
@@ -920,6 +924,7 @@ public class SoilParticleSettings : MonoBehaviour
         Vector3 pos = rock.transform.position;
         if (excludeDepositUnderBodies && IsDepositUnderBody(pos, rock))
         {
+            diagDiscardedUnderBodyM3 += particle_volume;
             Destroy(rock);
             rocks.Remove(rock);
             return;
@@ -957,7 +962,10 @@ public class SoilParticleSettings : MonoBehaviour
             {
                 var item = pendingDeposits[i];
                 if (excludeDepositUnderBodies && IsDepositUnderBody(item.pos, null))
+                {
+                    diagDiscardedUnderBodyM3 += item.volume;
                     continue;
+                }
                 DiagLogModify("deposit_pending", item.pos);
                 ModifyTerrain(item.pos, item.volume);
                 RecordDepositAge(item.created);
@@ -991,6 +999,7 @@ public class SoilParticleSettings : MonoBehaviour
 
                 if (excludeDepositUnderBodies && IsDepositUnderBody(rock.transform.position, rock))
                 {
+                    diagDiscardedUnderBodyM3 += particle_volume;
                     Destroy(rock);
                     rocks.RemoveAt(i);
                     continue;
@@ -1068,6 +1077,7 @@ public class SoilParticleSettings : MonoBehaviour
         // 機体（履帯・ブレード等）が載っている場所へは地形として戻さず、粒を消すだけにする。
         if (excludeDepositUnderBodies && IsDepositUnderBody(rock.transform.position, rock))
         {
+            diagDiscardedUnderBodyM3 += particle_volume;
             Destroy(rock);
             rocks.Remove(rock);
             return;
@@ -1367,6 +1377,17 @@ public class SoilParticleSettings : MonoBehaviour
         UnityEngine.Graphics.Blit(terrainTexture, heightmapRT0);
         UnityEngine.Graphics.Blit(terrainTexture, heightmapRT1);
         UnityEngine.Graphics.Blit(Texture2D.blackTexture, sedimentRT);
+        {
+            // 体積の診断（DiagTerrainVolumeChange）の基準にする、Play 開始時の GPU 側の高さの合計
+            var prevRT0 = RenderTexture.active;
+            RenderTexture.active = heightmapRT0;
+            var tex0 = new Texture2D(xRes, yRes, TextureFormat.RFloat, false, true);
+            tex0.ReadPixels(new Rect(0, 0, xRes, yRes), 0, 0);
+            RenderTexture.active = prevRT0;
+            diagGpuSum0 = 0.0;
+            foreach (float v in tex0.GetRawTextureData<float>()) diagGpuSum0 += v;
+            Destroy(tex0);
+        }
 
         float dx = (float)texelSize.x;
         float dy = (float)texelSize.y;
@@ -1392,10 +1413,140 @@ public class SoilParticleSettings : MonoBehaviour
         gameObject.GetComponent<Terrain>().terrainData.SetHeights(0, 0, originalHeights);
     }
 
+    /// <summary>
+    /// 地形全体の体積が Play 開始時（originalHeights）からどれだけ変わったか [m³]（診断用）。
+    /// 物理が見ている TerrainData の高さの差 × セル面積で数える。gpuVolumeM3 には、掘削・熱侵食が書く GPU 側
+    /// （heightmapRT0）を同じ方法で数えた値を返す（TerrainData へは 5×5 の読み戻しと機体周りの 1 s 同期しか
+    /// 届かないので、熱侵食が遠くへ動かした分はここにだけ現れる）。
+    /// </summary>
+    public double DiagTerrainVolumeChange(out double gpuVolumeM3)
+    {
+        var terrainData = GetComponent<Terrain>().terrainData;
+        int res = terrainData.heightmapResolution;
+        double cellArea = (double)terrainData.size.x / (res - 1) * terrainData.size.z / (res - 1);
+        terrainData.SyncHeightmap();
+        var now = terrainData.GetHeights(0, 0, res, res);
+        double sum = 0.0;
+        for (int y = 0; y < res; y++)
+            for (int x = 0; x < res; x++)
+                sum += now[y, x] - originalHeights[y, x];
+
+        // GPU 側: RFloat を読み、Start 時点の合計との差を取る。heightmapTexture の値は正規化した高さの半分
+        // （0〜0.5 が 0〜size.y）なので 2 倍して高さに直す。
+        var prevRT = RenderTexture.active;
+        RenderTexture.active = heightmapRT0;
+        var tex = new Texture2D(xRes, yRes, TextureFormat.RFloat, false, true);
+        tex.ReadPixels(new Rect(0, 0, xRes, yRes), 0, 0);
+        RenderTexture.active = prevRT;
+        double gpuSum = 0.0;
+        foreach (float v in tex.GetRawTextureData<float>()) gpuSum += v;
+        Destroy(tex);
+        gpuVolumeM3 = (gpuSum - diagGpuSum0) * 2.0 * terrainData.size.y * cellArea;
+        return sum * terrainData.size.y * cellArea;
+    }
+    private double diagGpuSum0;
+
+    /// <summary>
+    /// 診断用。点 p で ModifyTerrain(−v) と ModifyTerrain(+v) を 1 回ずつ行い、周り 7×7 セルの TerrainData の高さ [m] が
+    /// どう変わったかを返す（掘る側と戻す側の非対称・下限の切り捨てを見る）。最後に元の高さへ戻す。
+    /// </summary>
+    public string DiagProbeUnitResponse(Vector3 p, float v)
+    {
+        var terrainData = GetComponent<Terrain>().terrainData;
+        Vector3 rel = p - transform.position;
+        int cx = Mathf.Clamp(Mathf.RoundToInt(rel.x / terrainData.size.x * (xRes - 1)), 3, xRes - 4);
+        int cy = Mathf.Clamp(Mathf.RoundToInt(rel.z / terrainData.size.z * (yRes - 1)), 3, yRes - 4);
+        float sy = terrainData.size.y;
+        double cellArea = (double)terrainData.size.x / (xRes - 1) * terrainData.size.z / (yRes - 1);
+        float[,] h0 = terrainData.GetHeights(cx - 3, cy - 3, 7, 7);
+        // CopyActiveRenderTextureToHeightmap（SyncControl.None）だけでは CPU 側の高さが更新されないので、SyncHeightmap で反映してから読む
+        ModifyTerrain(p, -v);
+        terrainData.SyncHeightmap();
+        float[,] h1 = terrainData.GetHeights(cx - 3, cy - 3, 7, 7);
+        ModifyTerrain(p, v);
+        terrainData.SyncHeightmap();
+        float[,] h2 = terrainData.GetHeights(cx - 3, cy - 3, 7, 7);
+        double dvDig = 0, dvBack = 0;
+        float centerDig = (h1[3, 3] - h0[3, 3]) * sy, centerBack = (h2[3, 3] - h1[3, 3]) * sy;
+        float maxDig = 0, maxBack = 0;
+        for (int y = 0; y < 7; y++)
+            for (int x = 0; x < 7; x++)
+            {
+                dvDig += (h1[y, x] - h0[y, x]) * sy * cellArea;
+                dvBack += (h2[y, x] - h1[y, x]) * sy * cellArea;
+                maxDig = Mathf.Min(maxDig, (h1[y, x] - h0[y, x]) * sy);
+                maxBack = Mathf.Max(maxBack, (h2[y, x] - h1[y, x]) * sy);
+            }
+        string F(double d) => d.ToString("0.#####", System.Globalization.CultureInfo.InvariantCulture);
+        return $"probe v_m3={F(v)} base_height_m={F(h0[3, 3] * sy)} dig_dv_m3={F(dvDig)} return_dv_m3={F(dvBack)} dig_center_dh_m={F(centerDig)} return_center_dh_m={F(centerBack)} dig_min_dh_m={F(maxDig)} return_max_dh_m={F(maxBack)} " +
+               $"back_to_original_max_abs_m={F(MaxAbsDiff(h0, h2) * sy)} unit_scale_dv_per_v={F(-dvDig / v)}";
+    }
+    private static float MaxAbsDiff(float[,] a, float[,] b)
+    {
+        float m = 0;
+        for (int y = 0; y < a.GetLength(0); y++)
+            for (int x = 0; x < a.GetLength(1); x++)
+                m = Mathf.Max(m, Mathf.Abs(a[y, x] - b[y, x]));
+        return m;
+    }
+
+    /// <summary>診断用。Play 開始時の高さと今の高さの範囲 [m]（下限・上限の切り捨てが起きる場所にあるかを見る）。</summary>
+    public string DiagHeightStats()
+    {
+        var terrainData = GetComponent<Terrain>().terrainData;
+        int res = terrainData.heightmapResolution;
+        var now = terrainData.GetHeights(0, 0, res, res);
+        float sy = terrainData.size.y;
+        float o0 = float.MaxValue, o1 = float.MinValue, n0 = float.MaxValue, n1 = float.MinValue, d0 = 0, d1 = 0;
+        for (int y = 0; y < res; y++)
+            for (int x = 0; x < res; x++)
+            {
+                o0 = Mathf.Min(o0, originalHeights[y, x]); o1 = Mathf.Max(o1, originalHeights[y, x]);
+                n0 = Mathf.Min(n0, now[y, x]); n1 = Mathf.Max(n1, now[y, x]);
+                d0 = Mathf.Min(d0, now[y, x] - originalHeights[y, x]); d1 = Mathf.Max(d1, now[y, x] - originalHeights[y, x]);
+            }
+        string F(float d) => (d * sy).ToString("0.#####", System.Globalization.CultureInfo.InvariantCulture);
+        return $"height_stats original_min_m={F(o0)} original_max_m={F(o1)} now_min_m={F(n0)} now_max_m={F(n1)} dh_min_m={F(d0)} dh_max_m={F(d1)}";
+    }
+
+    /// <summary>粒のまま残っている体積 [m³]（地形上・バケット内の粒と、機体が動いていて保留中の粒）。</summary>
+    public float DiagParticleHeldVolume()
+    {
+        int n = 0;
+        foreach (var r in rocks) if (r != null) n++;
+        float v = n * particle_volume;
+        foreach (var d in pendingDeposits) v += d.volume;
+        return v;
+    }
+
+    /// <summary>削ったがまだ粒にしていない端数 [m³]（力に応じた掘削で、粒 1 個分に満たない分）。</summary>
+    public float DiagPendingParticleVolume() => pendingParticleVolume;
+
+    /// <summary>診断用。残っている粒（保留中を含む）をすべて今ここで地形へ戻す。試験の最後に収支を確かめるために使う。</summary>
+    public void DiagDepositAllNow()
+    {
+        foreach (var d in pendingDeposits.ToArray())
+        {
+            if (excludeDepositUnderBodies && IsDepositUnderBody(d.pos, null)) { diagDiscardedUnderBodyM3 += d.volume; continue; }
+            ModifyTerrain(d.pos, d.volume);
+        }
+        pendingDeposits.Clear();
+        foreach (var rock in rocks.ToArray())
+        {
+            if (rock == null) continue;
+            if (excludeDepositUnderBodies && IsDepositUnderBody(rock.transform.position, rock)) { diagDiscardedUnderBodyM3 += particle_volume; Destroy(rock); continue; }
+            ModifyTerrain(rock.transform.position, particle_volume);
+            Destroy(rock);
+        }
+        rocks.Clear();
+    }
+
     public void ModifyTerrain(Vector3 point, float diff)
     {
         if (!enable)
             return;
+
+        if (diff < 0f) diagDigRequestedM3 -= diff; else diagDepositRequestedM3 += diff;
 
         RenderTexture prevRT = RenderTexture.active;
 
