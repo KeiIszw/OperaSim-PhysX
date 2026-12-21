@@ -32,6 +32,10 @@ public class RockObjectDetector : MonoBehaviour
     public Vector3 stopAfterTerrainPos { get; private set; } = Vector3.zero;
     public double stopAfterTerrainTime { get; private set; } = double.NaN;
     public string rollTag = "";
+    public bool freezeRotationOnTerrain = false;
+    private Rigidbody cachedRigidbody = null;
+    private RigidbodyConstraints baseConstraints = RigidbodyConstraints.None;
+    private bool isTouchingTerrain = false;
     private Vector3 prevFixedPos = Vector3.zero;
     // 接地後に止まったとみなす速さ [m/s]。回収閾値（√0.2 ≒ 0.447 m/s）より十分低い値で、
     // 転がり・すべりがほぼ収まった時点を測るための目安。
@@ -44,6 +48,9 @@ public class RockObjectDetector : MonoBehaviour
         pos_last_terrain_collision = transform.position;
         last_terrain_collision_time = timecreated;
         prevFixedPos = transform.position;
+        cachedRigidbody = GetComponent<Rigidbody>();
+        if (cachedRigidbody != null)
+            baseConstraints = cachedRigidbody.constraints;
     }
 
     /// <summary>Terrain との接触位置・時刻を記録し、初回接触なら転がり計測の起点にする。</summary>
@@ -60,6 +67,19 @@ public class RockObjectDetector : MonoBehaviour
         }
         pos_last_terrain_collision = pos;
         last_terrain_collision_time = now;
+
+        // 粒の当たり判定は SphereCollider（半径 0.05 m）であり、PhysX では球の転がり抵抗が 0 のため
+        // 摩擦を上げても斜面や横速度で回転が生じて転がり続ける。接地中だけ回転を固定してすべり摩擦へ切り替える。
+        if (freezeRotationOnTerrain && !isTouchingTerrain)
+        {
+            isTouchingTerrain = true;
+            if (cachedRigidbody == null) cachedRigidbody = GetComponent<Rigidbody>();
+            if (cachedRigidbody != null)
+            {
+                cachedRigidbody.angularVelocity = Vector3.zero;
+                cachedRigidbody.constraints = baseConstraints | RigidbodyConstraints.FreezeRotation;
+            }
+        }
     }
 
     private void OnCollisionEnter(Collision collision)
@@ -72,6 +92,17 @@ public class RockObjectDetector : MonoBehaviour
     {
         if (collision.gameObject.name == terrainObjectName)
             RecordTerrainContact();
+    }
+
+    private void OnCollisionExit(Collision collision)
+    {
+        // Terrain から離れた時（バケットですくい上げた時・段差から落ちた時）は回転固定を戻す。
+        if (collision.gameObject.name == terrainObjectName && isTouchingTerrain)
+        {
+            isTouchingTerrain = false;
+            if (cachedRigidbody != null)
+                cachedRigidbody.constraints = baseConstraints;
+        }
     }
 
     private void FixedUpdate()
@@ -299,10 +330,32 @@ public class SoilParticleSettings : MonoBehaviour
     [System.NonSerialized] public bool diagBlockDig, diagBlockDeposit;
     [System.NonSerialized] public bool diagFreezePeriodicOnly; // true の時は diagFreezeTerrainWrites で機体周りの 1 s 同期だけ止める（ModifyTerrain は止めない）
 
+    [Header("接地後の転がり抑制")]
+    [Tooltip("地面（Terrain）に落ちた粒が球（SphereCollider）の当たり判定のまま転がり続けないよう、" +
+             "摩擦・角速度減衰・接地中の回転固定を適用する")]
+    public bool preventTerrainRolling = true;
+
+    [Tooltip("粒の静止摩擦係数。相手（Terrain・bucket_inner）の既定 0.6 と Average 合成する。" +
+             "1.0 なら実効 0.80（atan(0.80) ≒ 38.7° で安息角 30〜45° の中央付近）")]
+    public float rockStaticFriction = 1.0f;
+
+    [Tooltip("粒の動摩擦係数。相手（既定 0.6）と Average 合成する。0.9 なら実効 0.75")]
+    public float rockDynamicFriction = 0.9f;
+
+    [Tooltip("粒の角速度減衰（Rigidbody.angularDrag）。rockPrefab の既定は 0.1。" +
+             "空中や他の粒の上での不要な回転も抑える")]
+    public float rockAngularDrag = 8.0f;
+
+    [Tooltip("true の時、Terrain に触れている間だけ粒の回転を固定して転がりをすべり摩擦へ切り替える。" +
+             "バケット内・落下中は離れた時に解除されるため影響しない")]
+    public bool freezeRotationOnTerrain = true;
+
     [Tooltip("生成する粒子のPefabを設定してください")]
     public GameObject rockPrefab;
 
     private List<GameObject> rocks;
+    // シーン（SimpleScene.unity）や既存アセットを書き換えずに全粒へ共通の摩擦・反発 0 を当てるための実行時マテリアル。
+    private PhysicMaterial runtimeRockMaterial = null;
     private readonly List<Collider> crawlerColliders = new List<Collider>();
     private bool crawlerCollidersInitialized = false;
     private ConvexHullCalculator calc;
@@ -539,6 +592,16 @@ public class SoilParticleSettings : MonoBehaviour
         var detector = rock.GetComponent<RockObjectDetector>();
         detector.manager = this;
         detector.terrainObjectName = terrainObjectName;
+        if (preventTerrainRolling)
+        {
+            detector.freezeRotationOnTerrain = freezeRotationOnTerrain;
+            var rb = rock.GetComponent<Rigidbody>();
+            if (rb != null)
+                rb.angularDrag = Mathf.Max(0.0f, rockAngularDrag);
+            var mat = GetOrCreateRockMaterial();
+            foreach (var col in rock.GetComponentsInChildren<Collider>(true))
+                if (col != null) col.sharedMaterial = mat;
+        }
         rock.GetComponent<MeshFilter>().sharedMesh = mesh_patterns[UnityEngine.Random.Range(0, mesh_patterns.Count)];
 
         rocks.Add(rock);
@@ -1520,9 +1583,35 @@ public class SoilParticleSettings : MonoBehaviour
         jobCapacity = 0;
     }
 
+    /// <summary>
+    /// 全粒で共有する実行時 PhysicMaterial を返す（未作成なら生成）。
+    /// bounciness=0 と Minimum 合成で着地時の跳ね上がりを消し、Average 合成にすることで
+    /// Terrain（0.6）上では実効 0.80/0.75 の摩擦を得つつ、バケット（0.6）内で極端に張り付くのを避ける。
+    /// </summary>
+    private PhysicMaterial GetOrCreateRockMaterial()
+    {
+        if (runtimeRockMaterial == null)
+        {
+            runtimeRockMaterial = new PhysicMaterial("SoilParticleRuntime")
+            {
+                staticFriction = Mathf.Max(0.0f, rockStaticFriction),
+                dynamicFriction = Mathf.Max(0.0f, rockDynamicFriction),
+                bounciness = 0.0f,
+                frictionCombine = PhysicMaterialCombine.Average,
+                bounceCombine = PhysicMaterialCombine.Minimum
+            };
+        }
+        return runtimeRockMaterial;
+    }
+
     private void OnDestroy()
     {
         DisposeParticleJobArrays();
+        if (runtimeRockMaterial != null)
+        {
+            Destroy(runtimeRockMaterial);
+            runtimeRockMaterial = null;
+        }
     }
 
     void UpdateStickForce()
