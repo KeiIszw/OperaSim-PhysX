@@ -82,22 +82,40 @@ public class RockObjectDetector : MonoBehaviour
         }
     }
 
+    // 接触相手の物体名を、コライダーごとに覚えて terrainObjectName と比べる。
+    // 粒 40 個超が毎物理更新 OnCollisionStay を呼ぶ時に、gameObject.name が毎回文字列を作ってしまい（1 更新に数百 KB）、
+    // GC と接触処理の時間が増えたため。名前は実行中に変わらない前提（地形・バケット等は生成後に改名しない）。
+    private static readonly Dictionary<int, string> colliderObjectNameCache = new Dictionary<int, string>();
+
+    private bool IsTerrainContact(Collision collision)
+    {
+        int id = collision.collider.GetInstanceID();
+        if (!colliderObjectNameCache.TryGetValue(id, out string objectName))
+        {
+            // 粒は作っては消えるので ID が溜まり続ける。数千で捨てて作り直す（再取得は 1 回文字列を作るだけ）。
+            if (colliderObjectNameCache.Count > 4096) colliderObjectNameCache.Clear();
+            objectName = collision.gameObject.name;
+            colliderObjectNameCache[id] = objectName;
+        }
+        return objectName == terrainObjectName;
+    }
+
     private void OnCollisionEnter(Collision collision)
     {
-        if (collision.gameObject.name == terrainObjectName)
+        if (IsTerrainContact(collision))
             RecordTerrainContact();
     }
 
     private void OnCollisionStay(Collision collision)
     {
-        if (collision.gameObject.name == terrainObjectName)
+        if (IsTerrainContact(collision))
             RecordTerrainContact();
     }
 
     private void OnCollisionExit(Collision collision)
     {
         // Terrain から離れた時（バケットですくい上げた時・段差から落ちた時）は回転固定を戻す。
-        if (collision.gameObject.name == terrainObjectName && isTouchingTerrain)
+        if (isTouchingTerrain && IsTerrainContact(collision))
         {
             isTouchingTerrain = false;
             if (cachedRigidbody != null)
