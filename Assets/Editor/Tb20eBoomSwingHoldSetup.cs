@@ -2,13 +2,14 @@
 //
 // 目的: 2026-12-18（f25dca4）に swing_link の ArticulationBody を有効にしたことで、ブームスイングが
 //       物理的に動くようになった。ところが xDrive は仮置きの「ばね 10,000 N·m/rad・減衰 500」のままで、
-//       旋回の加減速で 3.7 Hz 前後で揺れ（10°/s 旋回で振れ幅 1.8°）、掘削の横荷重では 8.4° もずれていた
-//       （2026-12-21、Tb20eMotionTest "_swing"・Tb20eDigSwingTest "_digswing" で測定）。
+//       旋回の加減速で 3.7 Hz 前後で揺れ（10°/s 旋回で振れ幅 1.8°）、掘削→旋回では 3.7° ずれていた
+//       （2026-12-21、Tb20eMotionTest "_swing"・Tb20eDigSwingTest "_digswing_cycles2_legacy" で測定）。
 //       実機はスイングシリンダの油が閉じ込められて止まるので、ほかの関節の中立保持（Tb20eLeverController の
 //       neutralHoldStiffness 200,000）と同じ剛性で目標角 0° に保持し、揺れが残らないよう減衰も強める。
 //       ブームスイングの操作はまだ実装しないので、保持の目標角は 0°（ブーム正面）に固定する。
-// 結果（2026-12-21、適用前→後）: 旋回 10°/s の最大の振れ 0.97°→0.06°、掘削→旋回（_digswing）の最大のずれ 8.4°→0.6°、
-//       _digswing_cycles2 _var0〜4 の旋回中の衝撃（車体ヨー 20°/s 超）は 1/5 本→0/5 本。
+// 結果（2026-12-21、適用前→後）: 旋回 10°/s の最大の振れ 0.97°→0.06°。掘削あり（描画ありのバッチ実行）の
+//       _digswing_cycles2_legacy の最大のずれ 3.7°→0.45〜0.61°。車体ヨーの衝撃（掘削中・停止後の土の戻し）は前後とも出る。
+//       （上の 8.4° と、最初に書いた「衝撃 1/5→0/5」は -nographics で掘削が動いていない時の値だったので訂正した。）
 // 使い方（Editor を閉じた状態で）:
 //   Unity -batchmode -nographics -quit -projectPath <OperaSim-PhysX> \
 //         -executeMethod Tb20eBoomSwingHoldSetup.ApplyToScenes -logFile <log>
