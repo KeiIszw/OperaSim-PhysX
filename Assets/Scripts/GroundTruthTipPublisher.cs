@@ -115,7 +115,18 @@ public class GroundTruthTipPublisher : MonoBehaviour
         }
         // TerrainColliderのみを直接照会するので、Convexの作業機コライダーにレイを遮られない。
         if (terrains == null || terrains.Length == 0)
-            terrains = FindObjectsOfType<TerrainCollider>();
+        {
+            // 履帯専用の遅延同期 TerrainCollider は掘削直後の高さを反映していないため、
+            // 刃先クリアランス真値の照会先（見た目の地形）から除外する。
+            var found = FindObjectsOfType<TerrainCollider>();
+            var visual = new System.Collections.Generic.List<TerrainCollider>(found.Length);
+            foreach (var tc in found)
+            {
+                if (tc != null && !tc.gameObject.name.EndsWith(SoilParticleSettings.TrackColliderSuffix))
+                    visual.Add(tc);
+            }
+            terrains = visual.ToArray();
+        }
         CacheColliderPoints();
         if (!enabled) return;
         ros = ROSConnection.GetOrCreateInstance();

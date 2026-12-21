@@ -57,6 +57,19 @@ public class Tb20eCrawlerTracks : MonoBehaviour
     /// <summary>左右の履帯の中心間距離の半分 [m]。差動走行の計算に使う。</summary>
     public float TreadHalf => Mathf.Abs(MeanLocalX(leftTrack) - MeanLocalX(rightTrack)) / 2;
 
+    /// <summary>左右どちらかに走行指令（非 0）が入っているか。</summary>
+    public bool HasTravelCommand => Mathf.Abs(leftCommand) > CommandEpsilon || Mathf.Abs(rightCommand) > CommandEpsilon;
+
+    /// <summary>
+    /// 停止状態から走行指令が入った瞬間に呼ばれる通知。
+    /// 履帯専用の地形（SoilParticleSettings）は旋回・走行中には高さを写さないため、
+    /// 掘削直後の走行開始時に一度だけ最新の地形を写して段差の食い違いを防ぐ目的で使う。
+    /// </summary>
+    public static event System.Action<Tb20eCrawlerTracks> OnTravelStarted;
+
+    // 走行指令が 0 とみなすしきい値 [m/s]。微小な数値誤差で停止↔走行を繰り返さないための余裕。
+    const float CommandEpsilon = 1e-4f;
+
     float leftCommand, rightCommand;
 
     // 履帯の当たり判定の InstanceID → その履帯の接地面のワールド速度 [m/s]。
@@ -74,8 +87,12 @@ public class Tb20eCrawlerTracks : MonoBehaviour
     /// </summary>
     public void SetTrackSpeeds(float left, float right)
     {
+        bool wasStopped = !HasTravelCommand;
         leftCommand = Mathf.Clamp(left, -maxBeltSpeed, maxBeltSpeed);
         rightCommand = Mathf.Clamp(right, -maxBeltSpeed, maxBeltSpeed);
+        // 停止から動き始める瞬間だけ通知する（走行中の連続指令で毎回地形を書き換えないため）。
+        if (wasStopped && HasTravelCommand)
+            OnTravelStarted?.Invoke(this);
     }
 
     void OnEnable()

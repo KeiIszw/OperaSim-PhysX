@@ -251,6 +251,43 @@ public class SoilParticleSettings : MonoBehaviour
     [Tooltip("TB20e の履帯（Tb20eCrawlerTracks が持つ Collider）と土の粒との衝突を無視する")]
     public bool ignoreCrawlerParticleCollisions = true;
 
+    // ---- 履帯専用の地形の当たり判定（2026-12-21 追加）----
+    // 地形全体が 1 つの TerrainCollider（単一ハイトフィールド）のままだと、掘削・堆積で離れた場所を
+    // 書き換えても、その形状に触れている履帯区画との接触が作り直されて車体に衝撃が入る。
+    // Tb20eCrawlerTracks を持つ機体では、履帯区画だけを「描画しない複製 TerrainCollider」に当て、
+    // 旋回・走行していない静止中（および走行指令が入った瞬間）にだけ変化範囲の高さを写すことで、
+    // 掘削・粒回収による履帯接触の作り直しを避ける。TerrainTiler 使用時や履帯のないシーンでは無効。
+    [Header("履帯専用の地形の当たり判定（Tb20eCrawlerTracks があるシーンで自動有効）")]
+    [Tooltip("true の時、履帯区画だけを見た目の地形から分離し、遅延同期する非描画 TerrainCollider に当てる")]
+    public bool separateTrackTerrain = true;
+
+    [Tooltip("true の時、静止中の自動コピーをせず、走行指令が入った瞬間だけ履帯用地形へ高さを写す。" +
+             "静止中の SetHeights でも PhysX の接触ウォームスタートが切れ、車体がわずかに揺れて次の旋回で跳ねたため（2026-12-21 実測）")]
+    public bool syncTrackTerrainOnlyOnTravelStart = true;
+
+    [Tooltip("syncTrackTerrainOnlyOnTravelStart が false の時、見た目の地形の書き込みが落ち着いてから履帯用地形へ写すまでの待ち時間 [s]")]
+    public float trackTerrainSyncQuietSeconds = 0.5f;
+
+    /// <summary>履帯専用 TerrainCollider の GameObject 名末尾（GroundTruthTipPublisher 等の除外判定に使う）。</summary>
+    public const string TrackColliderSuffix = "_TrackCollider";
+
+    private GameObject trackTerrainObject = null;
+    private TerrainCollider trackTerrainCollider = null;
+    private TerrainCollider visualTerrainCollider = null;
+    private TerrainData trackTerrainData = null;
+    private readonly List<Tb20eCrawlerTracks> cachedCrawlerTracks = new List<Tb20eCrawlerTracks>();
+    private readonly HashSet<Collider> ignoredByTrackTerrain = new HashSet<Collider>();
+    private bool hasPendingTrackDirty = false;
+    private int trackDirtyMinX, trackDirtyMinY, trackDirtyMaxX, trackDirtyMaxY;
+    private double lastVisualTerrainWriteTime = double.NegativeInfinity;
+    private int diagTrackTerrainSyncCount = 0;
+    private int diagTrackTerrainTravelSyncCount = 0;
+    private int diagTrackTerrainSyncSkippedNoDiff = 0;
+    private int diagTrackTerrainSyncCells = 0;
+
+    /// <summary>履帯専用の非描画 TerrainCollider が現在有効か。</summary>
+    public bool TrackTerrainActive => trackTerrainCollider != null && trackTerrainCollider.enabled;
+
     [Tooltip("heightmapを同期する間隔(秒)")]
     public float syncPeriod = 1.0f;
 
@@ -508,9 +545,22 @@ public class SoilParticleSettings : MonoBehaviour
         last_created_time = Time.timeAsDouble;
     }
 
+    private void OnEnable()
+    {
+        Tb20eCrawlerTracks.OnTravelStarted += HandleTravelStarted;
+    }
+
+    private void OnDisable()
+    {
+        Tb20eCrawlerTracks.OnTravelStarted -= HandleTravelStarted;
+    }
+
     public void RegisterBucket(GameObject bucket)
     {
         buckets.Add(bucket);
+        // バケットが履帯機体のルート外に配置されていた場合でも、掘削・接触は見た目の地形だけに限定する。
+        if (trackTerrainCollider != null)
+            IgnoreTrackTerrainForHierarchy(bucket);
         // 刃先からの掘削なのに刃先の当たり判定がないバケットは、どこが触れても掘れない。設定漏れに気づけるよう 1 回だけ知らせる。
         if (requireEdgeEntry && !System.Array.Exists(bucket.GetComponentsInChildren<Collider>(true), c => c.name == edgeColliderName))
             Debug.LogWarning($"[SoilParticleSettings] requireEdgeEntry が有効ですが、バケット {bucket.name} の配下に刃先の当たり判定 '{edgeColliderName}' がありません。このバケットでは掘れません。");
@@ -527,11 +577,13 @@ public class SoilParticleSettings : MonoBehaviour
     private void RefreshCrawlerColliders()
     {
         crawlerColliders.Clear();
+        cachedCrawlerTracks.Clear();
         var seen = new HashSet<Collider>();
         foreach (var tracks in FindObjectsOfType<Tb20eCrawlerTracks>(true))
         {
             if (tracks == null)
                 continue;
+            cachedCrawlerTracks.Add(tracks);
             foreach (var col in tracks.leftTrack)
             {
                 if (col != null && seen.Add(col))
@@ -585,6 +637,7 @@ public class SoilParticleSettings : MonoBehaviour
 
         var rock = Instantiate(rockPrefab);
         IgnoreCrawlerCollisions(rock);
+        IgnoreTrackTerrainForHierarchy(rock);
 
         rock.transform.parent = null;
         rock.transform.position = point;
@@ -1270,6 +1323,7 @@ public class SoilParticleSettings : MonoBehaviour
             if (!tiler)
             {
                 terrainData.CopyActiveRenderTextureToHeightmap(rect, rect.min, TerrainHeightmapSyncControl.None);
+                MarkTrackTerrainDirty(rect);
             }
             else
             {
@@ -1604,8 +1658,252 @@ public class SoilParticleSettings : MonoBehaviour
         return runtimeRockMaterial;
     }
 
+    /// <summary>
+    /// 実行時に履帯専用 TerrainCollider の有効・無効を切り替える（試験での A/B 比較用）。
+    /// Start() の前後に呼ばれても順序に依存しないよう、必要に応じて生成または破棄を行う。
+    /// </summary>
+    public void SetSeparateTrackTerrain(bool value)
+    {
+        separateTrackTerrain = value;
+        if (!value)
+            TeardownTrackTerrain();
+        else if (originalHeights != null && trackTerrainObject == null)
+            SetupTrackTerrain();
+    }
+
+    /// <summary>
+    /// 履帯区画だけを当てる非描画 TerrainCollider を生成し、衝突関係を分離する。
+    /// 描画コンポーネント（Terrain）は付けないため描画・LOD・影のコストは増えない。
+    /// </summary>
+    private void SetupTrackTerrain()
+    {
+        if (!separateTrackTerrain || tiler != null || trackTerrainObject != null)
+            return;
+        if (crawlerColliders.Count == 0)
+            return;
+
+        var visualTerrain = GetComponent<Terrain>();
+        visualTerrainCollider = GetComponent<TerrainCollider>();
+        if (visualTerrain == null || visualTerrain.terrainData == null || visualTerrainCollider == null)
+            return;
+
+        trackTerrainData = Instantiate(visualTerrain.terrainData);
+        trackTerrainData.name = visualTerrain.terrainData.name + " (track)";
+
+        trackTerrainObject = new GameObject(gameObject.name + TrackColliderSuffix);
+        trackTerrainObject.layer = gameObject.layer;
+        trackTerrainObject.transform.SetPositionAndRotation(transform.position, transform.rotation);
+        trackTerrainObject.transform.localScale = transform.localScale;
+        DontDestroyOnLoad(trackTerrainObject);
+
+        trackTerrainCollider = trackTerrainObject.AddComponent<TerrainCollider>();
+        trackTerrainCollider.terrainData = trackTerrainData;
+        trackTerrainCollider.sharedMaterial = visualTerrainCollider.sharedMaterial;
+        // TerrainCollider の enableTreeColliders は Unity 2022.3 で非公開のため、複製側の木インスタンスを空にする。
+        trackTerrainData.treeInstances = new TreeInstance[0];
+
+        ignoredByTrackTerrain.Clear();
+        hasPendingTrackDirty = false;
+        lastVisualTerrainWriteTime = double.NegativeInfinity;
+
+        // 1. 履帯区画は見た目の地形を無視し、履帯専用地形だけに当てる。
+        foreach (var seg in crawlerColliders)
+        {
+            if (seg == null) continue;
+            Physics.IgnoreCollision(seg, visualTerrainCollider, true);
+            Physics.IgnoreCollision(seg, trackTerrainCollider, false);
+        }
+
+        // 2. 履帯以外の機体 Collider（車体・旋回体・アーム・バケット・Tip・ブレード）は履帯専用地形を無視する。
+        var trackSet = new HashSet<Collider>(crawlerColliders);
+        foreach (var tracks in cachedCrawlerTracks)
+        {
+            if (tracks == null) continue;
+            var root = tracks.transform.root;
+            foreach (var col in root.GetComponentsInChildren<Collider>(true))
+            {
+                if (col == null || trackSet.Contains(col)) continue;
+                Physics.IgnoreCollision(col, trackTerrainCollider, true);
+                ignoredByTrackTerrain.Add(col);
+            }
+        }
+
+        // 3. 既に登録済みのバケット・土の粒も履帯専用地形を無視する。
+        foreach (var bucket in buckets)
+            IgnoreTrackTerrainForHierarchy(bucket);
+        foreach (var rock in rocks)
+            IgnoreTrackTerrainForHierarchy(rock);
+    }
+
+    /// <summary>履帯専用 TerrainCollider を破棄し、履帯区画と見た目の地形の衝突を元に戻す。</summary>
+    private void TeardownTrackTerrain()
+    {
+        if (visualTerrainCollider != null)
+        {
+            foreach (var seg in crawlerColliders)
+                if (seg != null) Physics.IgnoreCollision(seg, visualTerrainCollider, false);
+        }
+        if (trackTerrainCollider != null)
+        {
+            foreach (var col in ignoredByTrackTerrain)
+                if (col != null) Physics.IgnoreCollision(col, trackTerrainCollider, false);
+        }
+        ignoredByTrackTerrain.Clear();
+        hasPendingTrackDirty = false;
+        if (trackTerrainObject != null)
+        {
+            Destroy(trackTerrainObject);
+            trackTerrainObject = null;
+        }
+        trackTerrainCollider = null;
+        if (trackTerrainData != null)
+        {
+            Destroy(trackTerrainData);
+            trackTerrainData = null;
+        }
+    }
+
+    /// <summary>指定オブジェクト配下の全 Collider を履帯専用地形との衝突対象から除外する。</summary>
+    private void IgnoreTrackTerrainForHierarchy(GameObject obj)
+    {
+        if (trackTerrainCollider == null || obj == null)
+            return;
+        var trackSet = new HashSet<Collider>(crawlerColliders);
+        foreach (var col in obj.GetComponentsInChildren<Collider>(true))
+        {
+            if (col == null || trackSet.Contains(col)) continue;
+            if (ignoredByTrackTerrain.Add(col))
+                Physics.IgnoreCollision(col, trackTerrainCollider, true);
+        }
+    }
+
+    /// <summary>見た目の地形で書き換えた heightmap 矩形を、履帯用地形への未反映範囲として記録する。</summary>
+    private void MarkTrackTerrainDirty(RectInt rect)
+    {
+        lastVisualTerrainWriteTime = Time.timeAsDouble;
+        if (trackTerrainCollider == null || rect.width <= 0 || rect.height <= 0)
+            return;
+        int x0 = rect.x;
+        int y0 = rect.y;
+        int x1 = rect.x + rect.width;
+        int y1 = rect.y + rect.height;
+        if (!hasPendingTrackDirty)
+        {
+            trackDirtyMinX = x0;
+            trackDirtyMinY = y0;
+            trackDirtyMaxX = x1;
+            trackDirtyMaxY = y1;
+            hasPendingTrackDirty = true;
+        }
+        else
+        {
+            if (x0 < trackDirtyMinX) trackDirtyMinX = x0;
+            if (y0 < trackDirtyMinY) trackDirtyMinY = y0;
+            if (x1 > trackDirtyMaxX) trackDirtyMaxX = x1;
+            if (y1 > trackDirtyMaxY) trackDirtyMaxY = y1;
+        }
+    }
+
+    /// <summary>いずれかの TB20e に走行指令が入っているか。</summary>
+    private bool IsAnyTrackCommandActive()
+    {
+        for (int i = 0; i < cachedCrawlerTracks.Count; i++)
+        {
+            var tracks = cachedCrawlerTracks[i];
+            if (tracks != null && tracks.HasTravelCommand)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 停止から走行指令が入った瞬間に、未反映の地形変化を履帯用地形へ 1 回写す。
+    /// 動き始める前に段差を合わせ、走行中の接触作り直しを避けるため。
+    /// </summary>
+    private void HandleTravelStarted(Tb20eCrawlerTracks tracks)
+    {
+        SyncTrackTerrainIfDue(true);
+    }
+
+    /// <summary>
+    /// 見た目の地形の未反映範囲を履帯用地形へ写す。
+    /// forceFromTravelStart が false の時は、旋回・走行しておらず、かつ見た目の地形への書き込みが
+    /// trackTerrainSyncQuietSeconds 以上止まっている時だけ写す。高さ差が 0 の時は SetHeights を呼ばない。
+    /// </summary>
+    private void SyncTrackTerrainIfDue(bool forceFromTravelStart)
+    {
+        if (trackTerrainCollider == null || trackTerrainData == null || !hasPendingTrackDirty)
+            return;
+
+        if (!forceFromTravelStart)
+        {
+            // 走行していない間は履帯下の地形が変わらない（excludeDepositUnderBodies）ので、
+            // 既定では走行指令が入った瞬間だけ写し、掘削〜旋回〜保持中の接触作り直しを 0 回にする。
+            if (syncTrackTerrainOnlyOnTravelStart)
+                return;
+            if (IsAnyTrackCommandActive() || !IsMachineSettled())
+                return;
+            if (Time.timeAsDouble - lastVisualTerrainWriteTime < trackTerrainSyncQuietSeconds)
+                return;
+        }
+
+        var visualTerrain = GetComponent<Terrain>();
+        if (visualTerrain == null || visualTerrain.terrainData == null)
+            return;
+        var visualData = visualTerrain.terrainData;
+
+        // GPU からの読み戻しがまだ CPU/Physics 側へ同期されていない場合は先に同期して最新高さを取る。
+        if (terrainHeightmapDirty)
+        {
+            visualData.SyncHeightmap();
+            terrainHeightmapDirty = false;
+        }
+
+        int res = visualData.heightmapResolution;
+        RectInt r = ClampRectToBounds(
+            new RectInt(trackDirtyMinX, trackDirtyMinY, trackDirtyMaxX - trackDirtyMinX, trackDirtyMaxY - trackDirtyMinY),
+            res, res);
+        hasPendingTrackDirty = false;
+        if (r.width <= 0 || r.height <= 0)
+            return;
+
+        float[,] src = visualData.GetHeights(r.x, r.y, r.width, r.height);
+        float[,] dst = trackTerrainData.GetHeights(r.x, r.y, r.width, r.height);
+        bool changed = false;
+        for (int y = 0; y < r.height && !changed; y++)
+            for (int x = 0; x < r.width; x++)
+                if (src[y, x] != dst[y, x]) { changed = true; break; }
+
+        if (!changed)
+        {
+            diagTrackTerrainSyncSkippedNoDiff++;
+            return;
+        }
+
+        trackTerrainData.SetHeights(r.x, r.y, src);
+        diagTrackTerrainSyncCount++;
+        if (forceFromTravelStart) diagTrackTerrainTravelSyncCount++;
+        diagTrackTerrainSyncCells += r.width * r.height;
+        if (diagRecordModify)
+        {
+            float cx = transform.position.x + (r.x + 0.5f * r.width) / (res - 1) * visualData.size.x;
+            float cz = transform.position.z + (r.y + 0.5f * r.height) / (res - 1) * visualData.size.z;
+            DiagLogModify(forceFromTravelStart ? "track_sync_travel" : "track_sync", new Vector3(cx, 0f, cz));
+        }
+    }
+
+    /// <summary>履帯専用地形の動作状態と同期統計を 1 行の要約文字列で返す。</summary>
+    public string DiagTrackTerrainSummary()
+    {
+        return $"track_terrain enabled={separateTrackTerrain} active={TrackTerrainActive} travel_only={syncTrackTerrainOnlyOnTravelStart} " +
+               $"syncs={diagTrackTerrainSyncCount} travel_syncs={diagTrackTerrainTravelSyncCount} " +
+               $"skipped_no_diff={diagTrackTerrainSyncSkippedNoDiff} cells={diagTrackTerrainSyncCells} " +
+               $"pending={(hasPendingTrackDirty ? 1 : 0)} quiet_s={trackTerrainSyncQuietSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)}";
+    }
+
     private void OnDestroy()
     {
+        TeardownTrackTerrain();
         DisposeParticleJobArrays();
         if (runtimeRockMaterial != null)
         {
@@ -1725,6 +2023,7 @@ public class SoilParticleSettings : MonoBehaviour
         cs.SetVector("texDim", new Vector4((float)xRes, (float)yRes, 0.0f, 0.0f));
         cs.SetTexture(thermalKernelIdx, "Sediment", sedimentRT);
 
+        SetupTrackTerrain();
         timeElapsed = 0.0f;
     }
 
@@ -1937,6 +2236,7 @@ public class SoilParticleSettings : MonoBehaviour
         }
         if (!tiler) {
             terrainData.CopyActiveRenderTextureToHeightmap(rect, rect.min, TerrainHeightmapSyncControl.None);
+            MarkTrackTerrainDirty(rect);
         } else {
             CopyActiveRenderTextureToHeightmapTiled(rect, point);
         }
@@ -2075,6 +2375,7 @@ public class SoilParticleSettings : MonoBehaviour
                     RectInt rect = new RectInt(posXInTerrain - 30, posYInTerrain - 30, 60, 60);
                     if (!tiler) {
                         terrainData.CopyActiveRenderTextureToHeightmap(rect, rect.min, TerrainHeightmapSyncControl.None);
+                        MarkTrackTerrainDirty(rect);
                     } else {
                         // in case if the terrain is tiled
                         CopyActiveRenderTextureToHeightmapTiled(rect, base_link.transform.position);
@@ -2098,6 +2399,9 @@ public class SoilParticleSettings : MonoBehaviour
             }
             terrainHeightmapDirty = false;
         }
+
+        // 見た目の地形の SyncHeightmap() 完了後に履帯用地形へ変化範囲を写す（最新高さを読むため）。
+        SyncTrackTerrainIfDue(false);
 
         // swap
         var temp = heightmapRT0;

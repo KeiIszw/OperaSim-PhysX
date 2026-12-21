@@ -55,6 +55,9 @@
 //   "_restpress<s>" "_restcontact" で接触した後も、ブームを下げるレバーを s 秒続けてから止める（通過点実行の「接地中に動かす」を
 //                   まねる。接触で即止めると載せているだけで力がほぼ 0 になる）。止めた後の 3 s の沈み込みを測る。
 //   "_bucketrev"    巻き込みのバケットレバーの向きを逆にする（向きの確認用）。
+//   "_notrackterrain" 履帯専用 TerrainCollider（separateTrackTerrain）を切り、単一地形で比べる。
+//   "_ttquiet"      履帯用地形の同期を、走行開始時のみではなく静止後の自動コピーも有効にして比べる。
+//   "_digdrive"     掘削・ブーム上げ後に旋回せず前進して掘った穴へ乗り入れ、走行開始時の同期と段差通過を測る。
 //   "_var<n>"       最初の待ち時間を n × 0.1 s 延ばす。物理は同じ入力なら毎回同じ結果になる
 //                   （2026-12-16 に同じラベル 2 回で全く同じ値を確認）ので、同じ条件の独立な試行の代わりに
 //                   操作の始まりをずらし、土の地形同期（1 s 周期）や粒の生成との位相を変えて、粒の落ち方の
@@ -71,6 +74,7 @@ using System.IO;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
+using RosMessageTypes.Geometry;
 using UnityEngine;
 
 public class Tb20eDigSwingTest : MonoBehaviour
@@ -146,6 +150,15 @@ public class Tb20eDigSwingTest : MonoBehaviour
     float maxBoomDriveRest, lastBoomDriveRest, maxTiltRest, maxPitchRest;
     float boomUpSeconds = BoomUpSeconds, bucketCurlLever = BucketCurlLever, curlSeconds = CurlSeconds;
     bool dropSoil, noDeposit, freezeTerrain, freezeLastOnly, freezePeriodicOnly, blockDig, blockDeposit;
+    bool digDrive;
+    Tb20eCrawlerTracks crawlerTracks;
+    DiffDriveController diffDrive;
+    MethodInfo executeTwist;
+    Vector3 digDriveStartPos;
+    float digDriveMaxTiltDeg, digDriveMaxYawRateDegps, digDriveMaxRollDeg, digDriveMaxPitchDeg, digDriveForwardM;
+    const float DigDriveSpeedMps = 0.4f;
+    const float DigDriveSeconds = 6.0f;
+    const float DigDriveStopSeconds = 2.0f;
     int prevModifyCount, prevPeriodicSyncCount;
     // "_nodeposit" で粒を消す距離 [m]。SoilParticleSettings が地形へ戻す条件（2 m 以上）より少し手前。
     const float NoDepositDistance = 1.9f;
@@ -181,14 +194,20 @@ public class Tb20eDigSwingTest : MonoBehaviour
         bucketBody = controller.bucket.targetArticulationBody;
         boomBody = controller.boom.targetArticulationBody;
         terrain = Terrain.activeTerrain;
-        var crawler = controller.GetComponent<Tb20eCrawlerTracks>();
-        if (crawler != null) { leftTrack = crawler.leftTrack; rightTrack = crawler.rightTrack; }
+        crawlerTracks = controller.GetComponent<Tb20eCrawlerTracks>();
+        if (crawlerTracks != null) { leftTrack = crawlerTracks.leftTrack; rightTrack = crawlerTracks.rightTrack; }
+        diffDrive = controller.GetComponent<DiffDriveController>();
+        if (diffDrive != null)
+            executeTwist = typeof(DiffDriveController).GetMethod("ExecuteTwist", BindingFlags.NonPublic | BindingFlags.Instance);
         groundY = terrain ? terrain.SampleHeight(chassis.position) + terrain.transform.position.y : chassis.position.y;
         swingStartDeg = swingBody.jointPosition[0] * Mathf.Rad2Deg;
         chassisYawStartDeg = chassis.rotation.eulerAngles.y;
 
         // 2. ラベルの比較用指定をこの Play の間だけ当てる
         dropSoil = label.Contains("_dropsoil");
+        // "_digdrive": 掘削・ブーム上げ・待ちの後に旋回せず前進して掘った穴の近くへ乗り入れ、
+        // 走行開始時の履帯用地形同期（travel_sync）と段差通過時の傾き・ヨーを確かめる。
+        digDrive = label.Contains("_digdrive");
         noDeposit = label.Contains("_nodeposit");
         freezeTerrain = label.Contains("_freezeterrain") || label.Contains("_freezelast") || label.Contains("_freezesync");
         freezeLastOnly = label.Contains("_freezelast") || label.Contains("_freezesync");
@@ -231,6 +250,14 @@ public class Tb20eDigSwingTest : MonoBehaviour
                 soil.settleCheckSwingAndTravelOnly = false;
                 soil.deferredDepositSettleSeconds = 3.0f;
             }
+        // "_notrackterrain": 履帯専用の地形（separateTrackTerrain）を切り、修正前と同じ単一地形で比べる。
+        if (label.Contains("_notrackterrain"))
+            foreach (var soil in FindObjectsOfType<SoilParticleSettings>())
+                soil.SetSeparateTrackTerrain(false);
+        // "_ttquiet": 履帯用地形の同期を、走行開始時のみではなく静止後の自動コピーも有効にして比べる。
+        if (label.Contains("_ttquiet"))
+            foreach (var soil in FindObjectsOfType<SoilParticleSettings>())
+                soil.syncTrackTerrainOnlyOnTravelStart = false;
         if (TryLabelNumber("_var", out v)) settleSeconds = SettleSeconds + v * VariationStepSeconds;
         if (TryLabelNumber("_coff", out v))
         {
@@ -259,8 +286,14 @@ public class Tb20eDigSwingTest : MonoBehaviour
 
         // 3. 機体の Rigidbody と各 ArticulationBody に接触の記録係を付ける
         contacts = new StringBuilder("t,self_body,self_collider,other,other_kind,event,impulse_Ns,min_separation_m,normal_y\n");
-        foreach (var body in controller.GetComponentsInChildren<ArticulationBody>(true)) AttachContactLogger(body.gameObject);
-        AttachContactLogger(chassis.gameObject);
+        // _digdrive（前進走行）では Tb20eContactLogger を付けない。Unity 2022.3 / PhysX で
+        // OnCollision* を持つ部品を車体へ追加すると Physics.ContactModifyEvent が呼ばれなくなり、
+        // 履帯のベルト速度が効かなくなったため（2026-12-21 実測: あり mod=0 回、なし mod=8514 回）。
+        if (!digDrive && !label.Contains("_nologger"))
+        {
+            foreach (var body in controller.GetComponentsInChildren<ArticulationBody>(true)) AttachContactLogger(body.gameObject);
+            AttachContactLogger(chassis.gameObject);
+        }
         soilSettings = FindObjectOfType<SoilParticleSettings>();
         soilTimeElapsed = typeof(SoilParticleSettings).GetField("timeElapsed", BindingFlags.NonPublic | BindingFlags.Instance);
         soilRocks = typeof(SoilParticleSettings).GetField("rocks", BindingFlags.NonPublic | BindingFlags.Instance);
@@ -451,10 +484,40 @@ public class Tb20eDigSwingTest : MonoBehaviour
                     pitchAtSwingStart = probe.PitchFrontDownDeg();
                     payloadAtSwingStartKg = payloadMassKg;
                     payloadCountAtSwingStart = payloadCount;
+                    if (digDrive && cyclesRemaining == 1 && crawlerTracks != null)
+                    {
+                        digDriveStartPos = chassis.position;
+                        digDriveMaxTiltDeg = digDriveMaxYawRateDegps = digDriveMaxRollDeg = digDriveMaxPitchDeg = digDriveForwardM = 0;
+                        Next("drive_into_trench", t);
+                        return true;
+                    }
                     swingStartDeg = swingBody.jointPosition[0] * Mathf.Rad2Deg;
                     Next("swing", t);
                 }
                 return true;
+            case "drive_into_trench":
+                SendDriveTwist(DigDriveSpeedMps, 0f);
+                {
+                    Vector3 d = chassis.position - digDriveStartPos;
+                    digDriveForwardM = Mathf.Max(digDriveForwardM, Mathf.Sqrt(d.x * d.x + d.z * d.z));
+                    digDriveMaxTiltDeg = Mathf.Max(digDriveMaxTiltDeg, probe.TiltFromStartDeg());
+                    digDriveMaxRollDeg = Mathf.Max(digDriveMaxRollDeg, Mathf.Abs(RollDeg()));
+                    digDriveMaxPitchDeg = Mathf.Max(digDriveMaxPitchDeg, Mathf.Abs(probe.PitchFrontDownDeg()));
+                    digDriveMaxYawRateDegps = Mathf.Max(digDriveMaxYawRateDegps, Mathf.Abs(chassis.angularVelocity.y * Mathf.Rad2Deg));
+                }
+                if (inPhase >= DigDriveSeconds)
+                {
+                    SendDriveTwist(0f, 0f);
+                    Next("drive_stop", t);
+                }
+                return true;
+            case "drive_stop":
+                SendDriveTwist(0f, 0f);
+                digDriveMaxTiltDeg = Mathf.Max(digDriveMaxTiltDeg, probe.TiltFromStartDeg());
+                digDriveMaxRollDeg = Mathf.Max(digDriveMaxRollDeg, Mathf.Abs(RollDeg()));
+                digDriveMaxPitchDeg = Mathf.Max(digDriveMaxPitchDeg, Mathf.Abs(probe.PitchFrontDownDeg()));
+                digDriveMaxYawRateDegps = Mathf.Max(digDriveMaxYawRateDegps, Mathf.Abs(chassis.angularVelocity.y * Mathf.Rad2Deg));
+                return inPhase < DigDriveStopSeconds;
             case "swing":
                 swingLever = swingLeverPercent;
                 if (SwingFromStartDeg() >= SwingTargetDeg || inPhase >= SwingTimeoutSeconds)
@@ -725,6 +788,11 @@ public class Tb20eDigSwingTest : MonoBehaviour
                                $"dig_events={soilSettings.diagDigEvents} rocks_spawned={soilSettings.diagRocksSpawned} removed_m3={F(soilSettings.diagRemovedVolume)} " +
                                $"contact_calls={soilSettings.diagContactCalls} max_contact_force_N={F(soilSettings.diagMaxContactForceN)} below_threshold_calls={soilSettings.diagBelowThresholdCalls}");
         if (soilSettings != null)
+            summary.AppendLine(soilSettings.DiagTrackTerrainSummary());
+        if (digDrive)
+            summary.AppendLine($"dig_drive forward_m={F(digDriveForwardM)} max_tilt_deg={F(digDriveMaxTiltDeg)} max_roll_deg={F(digDriveMaxRollDeg)} " +
+                               $"max_pitch_deg={F(digDriveMaxPitchDeg)} max_yaw_rate_degps={F(digDriveMaxYawRateDegps)}");
+        if (soilSettings != null)
             summary.AppendLine($"deposit swing_travel_only={soilSettings.settleCheckSwingAndTravelOnly} settle_s={F(soilSettings.deferredDepositSettleSeconds)} count={soilSettings.diagDepositCount} " +
                                $"age_mean_s={F(soilSettings.diagDepositCount > 0 ? (float)(soilSettings.diagDepositAgeSum / soilSettings.diagDepositCount) : float.NaN)} age_max_s={F(soilSettings.diagDepositAgeMax)} rocks_left={SoilRockCount()}");
         if (soilSettings != null)
@@ -764,6 +832,16 @@ public class Tb20eDigSwingTest : MonoBehaviour
     float BoomSwingDeg() =>
         boomSwingBody != null && boomSwingBody.enabled && boomSwingBody.jointPosition.dofCount > 0
             ? boomSwingBody.jointPosition[0] * Mathf.Rad2Deg : float.NaN;
+
+    /// <summary>DiffDriveController の ROS 指令受け口と同じ経路で走行速度を送る。</summary>
+    void SendDriveTwist(float linear, float angular)
+    {
+        if (diffDrive == null || executeTwist == null) return;
+        var twist = new TwistMsg();
+        twist.linear.x = linear;
+        twist.angular.z = angular;
+        executeTwist.Invoke(diffDrive, new object[] { twist });
+    }
 
     static Transform FindDeep(Transform root, string name)
     {
