@@ -847,16 +847,27 @@ public class SoilParticleSettings : MonoBehaviour
         }
     }
 
-    /// <summary>指定座標が登録済みバケットの bucketKeepDistance 以内なら true。</summary>
+    /// <summary>
+    /// 指定座標の粒がバケットの作業範囲内（まだ地形へ戻すべきでない位置）なら true。
+    /// settleCheckSwingAndTravelOnly の時は、0.65 m 球の保留（bucketKeepDistance）でバケット横・斜めの粒まで
+    /// 長く残さないよう、当たり判定の箱に基づく IsInsideBucketBounds（バケットの中・真上・すぐ下 bucketColumnClearance 未満）に絞る。
+    /// 当たり判定が見つからないバケットだけ bucketKeepDistance の球判定を使う。
+    /// </summary>
     private bool IsNearBucket(Vector3 pos)
     {
         float keepDist = Mathf.Max(0.0f, bucketKeepDistance);
         foreach (var bucket in buckets)
         {
             if (bucket == null) continue;
+            if (settleCheckSwingAndTravelOnly)
+            {
+                if (IsInsideBucketBounds(bucket, pos, out bool hasBounds))
+                    return true;
+                if (!hasBounds && Vector3.Distance(bucket.transform.position, pos) < keepDist)
+                    return true;
+                continue;
+            }
             if (Vector3.Distance(bucket.transform.position, pos) < keepDist)
-                return true;
-            if (settleCheckSwingAndTravelOnly && IsInsideBucketBounds(bucket, pos))
                 return true;
         }
         return false;
@@ -873,7 +884,7 @@ public class SoilParticleSettings : MonoBehaviour
     /// （2026-12-21 の _digswing_cycles2_var0、ブーム上げ中に 27 粒を一度に戻した時）。バケットが近くにある間は粒のまま残す。
     /// 箱の下端が十分高ければ（バケットが上がりきった後など）盛り上がっても届かないので戻す。
     /// </summary>
-    private bool IsInsideBucketBounds(GameObject bucket, Vector3 pos)
+    private bool IsInsideBucketBounds(GameObject bucket, Vector3 pos, out bool hasBounds)
     {
         var root = bucket.transform.parent != null ? bucket.transform.parent : bucket.transform;
         bool any = false;
@@ -884,6 +895,7 @@ public class SoilParticleSettings : MonoBehaviour
             if (!any) { b = c.bounds; any = true; }
             else b.Encapsulate(c.bounds);
         }
+        hasBounds = any;
         if (!any) return false;
         // 粒がバケットより高い位置にある時（箱の下端が粒より低い時）は、差が負になるので常に保留側になる。
         return pos.x >= b.min.x - BucketBoundsMargin && pos.x <= b.max.x + BucketBoundsMargin
@@ -959,11 +971,17 @@ public class SoilParticleSettings : MonoBehaviour
         bool fast = velSq >= 0.2f;
         bool far = !(Vector3.Distance(pos, det.pos_last_terrain_collision) < 0.1f || IsNearTerrainForDeposit(pos));
         bool nearBucket = false, column = false;
+        float keepDist = Mathf.Max(0.0f, bucketKeepDistance);
         foreach (var bucket in buckets)
         {
             if (bucket == null) continue;
-            if (Vector3.Distance(bucket.transform.position, pos) < Mathf.Max(0.0f, bucketKeepDistance)) nearBucket = true;
-            if (settleCheckSwingAndTravelOnly && IsInsideBucketBounds(bucket, pos)) column = true;
+            if (settleCheckSwingAndTravelOnly)
+            {
+                if (IsInsideBucketBounds(bucket, pos, out bool hasBounds)) column = true;
+                else if (!hasBounds && Vector3.Distance(bucket.transform.position, pos) < keepDist) nearBucket = true;
+                continue;
+            }
+            if (Vector3.Distance(bucket.transform.position, pos) < keepDist) nearBucket = true;
         }
         bool moving = deferDepositWhileMachineMoves && !IsMachineSettled();
         if (any != null)
