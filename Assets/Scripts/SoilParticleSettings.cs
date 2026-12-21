@@ -190,6 +190,16 @@ public class SoilParticleSettings : MonoBehaviour
              "TB20e のバケット半径は約 0.50 m のため 0.65 m 前後が目安（従来の 2.0 m は大型機向け）")]
     public float bucketKeepDistance = 0.65f;
 
+    // 2026-12-21 追加: settleCheckSwingAndTravelOnly の時にバケットの真上・真下の粒を保留する条件に、高さの上限を付ける。
+    // 以前は高さを問わず、バケット（と腕）が粒の真上のどれだけ高くにあっても、バケットがその場所を離れる（旋回して
+    // 止まる）まで戻さなかったため、掘った穴にこぼれた粒は掘削から 11〜15 s 後の旋回後にまとめて戻っていた。
+    // 戻すと地形が粒の体積ぶん盛り上がる（粒 1 個あたり約 0.017 m、同じ場所に 40 個で約 0.7 m が上限）ので、
+    // バケットの下端がその高さより上にある間は戻してよく、近い間（地形がバケットに食い込む恐れがある間）だけ待たせる。
+    [Tooltip("バケット（と腕）の当たり判定の下端が粒より何 m 以上高ければ、真上の粒を地形へ戻してよいか。" +
+             "戻した山が届く高さ（粒 1 個で約 0.017 m、同じ場所に 40 個で約 0.7 m）より少し低い値にして、近い間だけ待たせる。" +
+             "settleCheckSwingAndTravelOnly の時だけ効く")]
+    public float bucketColumnClearance = 0.6f;
+
     [Tooltip("他の粒の上に積もって Terrain に直接触れていない粒でも、地表からこの高さ(m)以内で静止していれば回収対象にする")]
     public float maxPileDepositHeight = 0.45f;
 
@@ -857,12 +867,13 @@ public class SoilParticleSettings : MonoBehaviour
 
     /// <summary>
     /// 粒が、バケットの当たり判定（バケット自身と、その親の ArticulationBody 配下の Collider）を囲む箱の
-    /// 真上・真下（水平に BucketBoundsMargin 広げた範囲、高さは問わない）にあるか。
+    /// 真上・真下（水平に BucketBoundsMargin 広げた範囲）にあり、かつ箱の下端が粒より bucketColumnClearance 未満の高さにあるか。
     /// settleCheckSwingAndTravelOnly の時は、ブームやアームを動かしている間も粒を地形へ戻す。掘った穴にこぼれた粒を
     /// バケットの真下でまとめて地形へ戻すと、穴の底が一度に盛り上がってバケットに食い込み、機体が跳ねた
-    /// （2026-12-21 の _digswing_cycles2_var0、ブーム上げ中に 27 粒を一度に戻した時）。バケットがその場所を離れるまで粒のまま残す。
+    /// （2026-12-21 の _digswing_cycles2_var0、ブーム上げ中に 27 粒を一度に戻した時）。バケットが近くにある間は粒のまま残す。
+    /// 箱の下端が十分高ければ（バケットが上がりきった後など）盛り上がっても届かないので戻す。
     /// </summary>
-    private static bool IsInsideBucketBounds(GameObject bucket, Vector3 pos)
+    private bool IsInsideBucketBounds(GameObject bucket, Vector3 pos)
     {
         var root = bucket.transform.parent != null ? bucket.transform.parent : bucket.transform;
         bool any = false;
@@ -874,8 +885,10 @@ public class SoilParticleSettings : MonoBehaviour
             else b.Encapsulate(c.bounds);
         }
         if (!any) return false;
+        // 粒がバケットより高い位置にある時（箱の下端が粒より低い時）は、差が負になるので常に保留側になる。
         return pos.x >= b.min.x - BucketBoundsMargin && pos.x <= b.max.x + BucketBoundsMargin
-            && pos.z >= b.min.z - BucketBoundsMargin && pos.z <= b.max.z + BucketBoundsMargin;
+            && pos.z >= b.min.z - BucketBoundsMargin && pos.z <= b.max.z + BucketBoundsMargin
+            && b.min.y - pos.y < bucketColumnClearance;
     }
 
     /// <summary>指定座標の地表ワールド Y を取得する。</summary>
