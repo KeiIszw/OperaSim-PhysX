@@ -1444,6 +1444,42 @@ public class SoilParticleSettings : MonoBehaviour
         return false;
     }
 
+    // バケットの当たり判定を囲む箱の、物理更新ごとの計算結果。粒 1 個ごと・物理更新ごとに
+    // 「バケットの親の下の Collider 全部を集めて箱を作る」と、アーム全体の Collider（数百個）を毎回なめて重く、
+    // バケットに粒が溜まる掘削の後半（粒 40 個超）で 1 回の物理更新が 5 ms を超え、描画が 50 ms を超えた（2026-12-21）。
+    // 箱はその物理更新の中では変わらないので、物理更新の時刻（fixedTime）が同じ間は計算結果を使い回す。
+    // 判定の余白は 0.3 m あり、物理計算の前後で箱が動く量（1 更新で数 mm）は結果に影響しない。
+    private struct BucketBoundsCacheEntry
+    {
+        public double fixedTime;
+        public bool hasBounds;
+        public Bounds bounds;
+    }
+    private readonly Dictionary<GameObject, BucketBoundsCacheEntry> bucketBoundsCache = new Dictionary<GameObject, BucketBoundsCacheEntry>();
+
+    /// <summary>バケットの当たり判定（バケット自身と、その親の配下の Collider）を囲む箱を返す。同じ物理更新の間は前回の結果を使う。</summary>
+    private Bounds GetBucketCollisionBounds(GameObject bucket, out bool hasBounds)
+    {
+        double now = Time.fixedTimeAsDouble;
+        if (bucketBoundsCache.TryGetValue(bucket, out var cached) && cached.fixedTime == now)
+        {
+            hasBounds = cached.hasBounds;
+            return cached.bounds;
+        }
+        var root = bucket.transform.parent != null ? bucket.transform.parent : bucket.transform;
+        bool any = false;
+        Bounds b = default;
+        foreach (var c in root.GetComponentsInChildren<Collider>())
+        {
+            if (!c.enabled || c.isTrigger) continue;
+            if (!any) { b = c.bounds; any = true; }
+            else b.Encapsulate(c.bounds);
+        }
+        bucketBoundsCache[bucket] = new BucketBoundsCacheEntry { fixedTime = now, hasBounds = any, bounds = b };
+        hasBounds = any;
+        return b;
+    }
+
     // バケットの当たり判定を囲む箱を水平にこれだけ広げて、その真上・真下の粒を地形へ戻さない [m]。
     private const float BucketBoundsMargin = 0.3f;
 
@@ -1457,15 +1493,7 @@ public class SoilParticleSettings : MonoBehaviour
     /// </summary>
     private bool IsInsideBucketBounds(GameObject bucket, Vector3 pos, out bool hasBounds)
     {
-        var root = bucket.transform.parent != null ? bucket.transform.parent : bucket.transform;
-        bool any = false;
-        Bounds b = default;
-        foreach (var c in root.GetComponentsInChildren<Collider>())
-        {
-            if (!c.enabled || c.isTrigger) continue;
-            if (!any) { b = c.bounds; any = true; }
-            else b.Encapsulate(c.bounds);
-        }
+        Bounds b = GetBucketCollisionBounds(bucket, out bool any);
         hasBounds = any;
         if (!any) return false;
         // 粒がバケットより高い位置にある時（箱の下端が粒より低い時）は、差が負になるので常に保留側になる。
