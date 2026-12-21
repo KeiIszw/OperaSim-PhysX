@@ -196,7 +196,7 @@ public class SoilParticleSettings : MonoBehaviour
     // 刃先が 3〜7 cm 沈んだ。土の強さ（掘れ始める力）と掘れる速さを設定できるようにする。
     // 既定（Default・閾値 0・係数 0）は従来の動作と完全に同じ。
     [Header("土の硬さ（Default は力に依存しない従来の掘削）")]
-    [Tooltip("硬さの段階。Default と Custom は下の2つの数値を使い、Soft/Medium/Hard は段階表の値で置き換える")]
+    [Tooltip("硬さの段階。Soft/Medium/Hard を選ぶと下の2つの欄に段階表の値が入る。欄を手で書き換えると Custom になる。Default は 0（力に依存しない従来の掘削）")]
     public SoilHardnessPreset hardnessPreset = SoilHardnessPreset.Default;
 
     [Tooltip("掘れ始める力 [N]。バケットと地形の接触力（Collision.impulse / fixedDeltaTime）がこれを超えた時だけ掘る。0 以下は力を問わない")]
@@ -738,23 +738,92 @@ public class SoilParticleSettings : MonoBehaviour
         (0f, 0f),         // Custom（欄の値をそのまま使う）
     };
 
-    /// <summary>実際に使う掘れ始める力 [N]。Soft/Medium/Hard は段階表、それ以外は digThresholdN。</summary>
-    public float EffectiveDigThresholdN => UsesPresetTable ? HardnessPresets[(int)hardnessPreset].thresholdN : digThresholdN;
-    /// <summary>実際に使う掘れる速さの係数 [m³/(N·s)]。</summary>
-    public float EffectiveDigVolumeRate => UsesPresetTable ? HardnessPresets[(int)hardnessPreset].rate : digVolumeRate;
-    private bool UsesPresetTable => hardnessPreset == SoilHardnessPreset.Soft || hardnessPreset == SoilHardnessPreset.Medium || hardnessPreset == SoilHardnessPreset.Hard;
+    // インスペクタでのプリセット変更と欄の手編集を区別するための前回値。
+    // シーン YAML（SimpleScene / HttpScene）へ不要なフィールドを増やさないため非シリアライズにする。
+    private bool hardnessTrackerInitialized = false;
+    private SoilHardnessPreset lastHardnessPreset = SoilHardnessPreset.Default;
+
+    /// <summary>実際に使う掘れ始める力 [N]。プリセット選択時に欄へ値が入るため、欄の値に一本化する（Default は常に 0）。</summary>
+    public float EffectiveDigThresholdN => hardnessPreset == SoilHardnessPreset.Default ? 0f : digThresholdN;
+    /// <summary>実際に使う掘れる速さの係数 [m³/(N·s)]。プリセット選択時に欄へ値が入るため、欄の値に一本化する（Default は常に 0）。</summary>
+    public float EffectiveDigVolumeRate => hardnessPreset == SoilHardnessPreset.Default ? 0f : digVolumeRate;
+    private static bool UsesPresetTable(SoilHardnessPreset preset) =>
+        preset == SoilHardnessPreset.Soft || preset == SoilHardnessPreset.Medium || preset == SoilHardnessPreset.Hard;
     /// <summary>true の時だけ、力に応じた掘削（閾値・速さ）を使う。false は従来の掘削そのまま。</summary>
     public bool HardnessActive => EffectiveDigThresholdN > 0f || EffectiveDigVolumeRate > 0f;
 
-    /// <summary>"soft" / "medium" / "hard" / "default" を設定する。他の文字列は false（何も変えない）。</summary>
+    /// <summary>指定したプリセットの表の値をインスペクタの欄（digThresholdN / digVolumeRate）へ書き込む。Custom の時は直前の値を残す。</summary>
+    private void ApplyHardnessPresetValues(SoilHardnessPreset preset)
+    {
+        hardnessPreset = preset;
+        if (preset == SoilHardnessPreset.Default)
+        {
+            digThresholdN = 0f;
+            digVolumeRate = 0f;
+        }
+        else if (UsesPresetTable(preset))
+        {
+            var p = HardnessPresets[(int)preset];
+            digThresholdN = p.thresholdN;
+            digVolumeRate = p.rate;
+        }
+        lastHardnessPreset = preset;
+        hardnessTrackerInitialized = true;
+    }
+
+    /// <summary>
+    /// インスペクタでプリセットを変えた時に段階表の値を下の欄へ反映し、欄を手で書き換えた時は Custom へ切り替える。
+    /// 初回（シーン読み込み・ドメインリロード直後）は保存済みの値を壊さないよう現在値を記憶するだけにする。
+    /// </summary>
+    private void OnValidate()
+    {
+        if (!hardnessTrackerInitialized)
+        {
+            // 旧版で Soft/Medium/Hard のまま欄が 0/0 で保存されていた場合だけ表の値を補う。
+            if (UsesPresetTable(hardnessPreset) && digThresholdN == 0f && digVolumeRate == 0f)
+                ApplyHardnessPresetValues(hardnessPreset);
+            else
+            {
+                lastHardnessPreset = hardnessPreset;
+                hardnessTrackerInitialized = true;
+            }
+            return;
+        }
+
+        if (hardnessPreset != lastHardnessPreset)
+        {
+            ApplyHardnessPresetValues(hardnessPreset);
+            return;
+        }
+
+        if (hardnessPreset == SoilHardnessPreset.Default)
+        {
+            if (!Mathf.Approximately(digThresholdN, 0f) || !Mathf.Approximately(digVolumeRate, 0f))
+            {
+                hardnessPreset = SoilHardnessPreset.Custom;
+                lastHardnessPreset = SoilHardnessPreset.Custom;
+            }
+        }
+        else if (UsesPresetTable(hardnessPreset))
+        {
+            var p = HardnessPresets[(int)hardnessPreset];
+            if (!Mathf.Approximately(digThresholdN, p.thresholdN) || !Mathf.Approximately(digVolumeRate, p.rate))
+            {
+                hardnessPreset = SoilHardnessPreset.Custom;
+                lastHardnessPreset = SoilHardnessPreset.Custom;
+            }
+        }
+    }
+
+    /// <summary>"soft" / "medium" / "hard" / "default" を設定し、段階表の値を欄へ反映する。他の文字列は false（何も変えない）。</summary>
     public bool TrySetHardnessPreset(string name)
     {
         switch (name)
         {
-            case "default": hardnessPreset = SoilHardnessPreset.Default; digThresholdN = 0f; digVolumeRate = 0f; return true;
-            case "soft": hardnessPreset = SoilHardnessPreset.Soft; return true;
-            case "medium": hardnessPreset = SoilHardnessPreset.Medium; return true;
-            case "hard": hardnessPreset = SoilHardnessPreset.Hard; return true;
+            case "default": ApplyHardnessPresetValues(SoilHardnessPreset.Default); return true;
+            case "soft": ApplyHardnessPresetValues(SoilHardnessPreset.Soft); return true;
+            case "medium": ApplyHardnessPresetValues(SoilHardnessPreset.Medium); return true;
+            case "hard": ApplyHardnessPresetValues(SoilHardnessPreset.Hard); return true;
             default: return false;
         }
     }
@@ -765,6 +834,8 @@ public class SoilParticleSettings : MonoBehaviour
         hardnessPreset = SoilHardnessPreset.Custom;
         digThresholdN = thresholdN;
         digVolumeRate = rate;
+        lastHardnessPreset = SoilHardnessPreset.Custom;
+        hardnessTrackerInitialized = true;
     }
 
     // 力に応じた掘削の状態。削った体積のうち、まだ粒にしていない分（粒 1 個分たまったら粒を出す）。
@@ -862,6 +933,9 @@ public class SoilParticleSettings : MonoBehaviour
         if (contactForceFilterSeconds <= 0f) return contactForceSum;
         return filteredForce * Mathf.Exp(-(float)(now - filterTime) / contactForceFilterSeconds);
     }
+
+    /// <summary>診断用: 現在のならしたバケット接触力 [N] を返す。HardnessActive または diagRecordContacts が true の時だけ更新される。</summary>
+    public float DiagFilteredForceNow() => FilteredForceNow(Time.timeAsDouble);
 
     /// <summary>
     /// 刃先からの掘削の判定。この接触（Collider の組）が刃先の当たり判定と地形のもので、刃先が先頭になる向きで、
