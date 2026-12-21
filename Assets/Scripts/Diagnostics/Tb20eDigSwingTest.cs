@@ -22,6 +22,7 @@
 //   "_swc<値>"      旋回軸の velocityResistance（速度駆動の係数＝xDrive.damping）をこの値にする。例: "_swc50000"。
 //   "_swf<N·m>"     旋回軸の xDrive.forceLimit（駆動・中立保持・逆流防止の力の上限）をこの値にする。例: "_swf2600"。
 //   "_lever<%>"     旋回レバーの量 [%]。既定 100。
+//   "_olddefer"     粒を地形へ戻す保留を以前の設定（機体全体が 3 s 静止するまで）に戻す。
 //   "_legacy"       刃先からの掘削（SoilParticleSettings.requireEdgeEntry）を切り、従来の掘削（バケットのどこが触れても掘る）で比べる。
 //   "_boomup<秒>"   掘削後にブームを上げる時間 [s]。既定 2.5。0 にするとバケットを土に入れたまま旋回する
 //                   （掘ってすぐ旋回した時、刃先が地面に掛かったまま横へ引きずる状況）。
@@ -216,6 +217,13 @@ public class Tb20eDigSwingTest : MonoBehaviour
         // "_legacy": 刃先からの掘削（requireEdgeEntry）を切り、バケットのどこが触れても掘る従来の掘削で比べる。
         if (label.Contains("_legacy"))
             foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.requireEdgeEntry = false;
+        // "_olddefer": 粒を地形へ戻す保留を 2026-12-21 より前の設定（機体全体が 3 s 静止するまで保留）に戻して比べる。
+        if (label.Contains("_olddefer"))
+            foreach (var soil in FindObjectsOfType<SoilParticleSettings>())
+            {
+                soil.settleCheckSwingAndTravelOnly = false;
+                soil.deferredDepositSettleSeconds = 3.0f;
+            }
         if (TryLabelNumber("_var", out v)) settleSeconds = SettleSeconds + v * VariationStepSeconds;
         if (TryLabelNumber("_coff", out v))
         {
@@ -632,6 +640,9 @@ public class Tb20eDigSwingTest : MonoBehaviour
             summary.AppendLine($"soil hardness={soilSettings.hardnessPreset} threshold_N={F(soilSettings.EffectiveDigThresholdN)} rate_m3_per_Ns={soilSettings.EffectiveDigVolumeRate.ToString("G4", CultureInfo.InvariantCulture)} " +
                                $"dig_events={soilSettings.diagDigEvents} rocks_spawned={soilSettings.diagRocksSpawned} removed_m3={F(soilSettings.diagRemovedVolume)} " +
                                $"contact_calls={soilSettings.diagContactCalls} max_contact_force_N={F(soilSettings.diagMaxContactForceN)} below_threshold_calls={soilSettings.diagBelowThresholdCalls}");
+        if (soilSettings != null)
+            summary.AppendLine($"deposit swing_travel_only={soilSettings.settleCheckSwingAndTravelOnly} settle_s={F(soilSettings.deferredDepositSettleSeconds)} count={soilSettings.diagDepositCount} " +
+                               $"age_mean_s={F(soilSettings.diagDepositCount > 0 ? (float)(soilSettings.diagDepositAgeSum / soilSettings.diagDepositCount) : float.NaN)} age_max_s={F(soilSettings.diagDepositAgeMax)} rocks_left={SoilRockCount()}");
         if (soilSettings != null)
             summary.AppendLine($"edge require={soilSettings.requireEdgeEntry} pressure_kpa={F(soilSettings.edgePenetrationPressureKPa)} max_kpa={F(soilSettings.diagMaxEdgePressureKPa)} " +
                                $"accepted={soilSettings.diagEdgeAccepted} rej_not_edge={soilSettings.diagEdgeRejectNotEdge} rej_angle={soilSettings.diagEdgeRejectAngle} rej_pressure={soilSettings.diagEdgeRejectPressure}");
