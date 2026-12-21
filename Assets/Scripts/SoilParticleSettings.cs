@@ -2231,7 +2231,11 @@ public class SoilParticleSettings : MonoBehaviour
         {
             Graphics.Blit(source, rt);
             RenderTexture.active = rt;
-            tex = new Texture2D(size, size, TextureFormat.RGBA32, true, false);
+            // Built-in RP の Nature/Terrain/Standard は、diffuseTexture にアルファチャンネルがあると
+            // TerrainLayer.smoothness を無視して diffuse.a をそのまま Smoothness に使う（以前は RGBA32 で a=255 のため
+            // Smoothness=1.0 の強い光沢になっていた）。元の地面層（GrassRockyAlbedo / GrassHillAlbedo）と同様に
+            // アルファなしの RGB24 を使うことで、TerrainLayer.smoothness=0 のマットな質感にする。
+            tex = new Texture2D(size, size, TextureFormat.RGB24, true, false);
             tex.ReadPixels(new Rect(0, 0, size, size), 0, 0);
 
             // プロジェクトは Gamma 色空間（m_ActiveColorSpace=0）のため、そのままの sRGB 乗算で狙った暗さになる。
@@ -2246,7 +2250,7 @@ public class SoilParticleSettings : MonoBehaviour
                     (byte)((p.r * tr) / 255),
                     (byte)((p.g * tg) / 255),
                     (byte)((p.b * tb) / 255),
-                    255);
+                    0);
             }
             tex.SetPixels32(pixels);
             tex.wrapMode = TextureWrapMode.Repeat;
