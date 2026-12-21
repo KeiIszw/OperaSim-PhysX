@@ -89,6 +89,12 @@ public class Tb20eDigSwingTest : MonoBehaviour
     // 刃先を地表からこれだけ下へ入れる [m]。バケット（約 0.04 m³）が半分ほど埋まる深さ。
     const float DigDepthMeters = 0.25f;
     const float BoomDownMaxSeconds = 4.0f;
+    // ブーム下げ段で車体の前上がりを止める傾き [deg]（PitchFrontDownDeg が -この値以下で終了）。
+    // 地形の体積換算修正（96f794f）後は 1 粒の掘削深さが約 1/3 になり、全開下げで 0.25 m を追い続けると
+    // 4 s で掘削が追いつかず車体前方が -25〜-33° まで浮き上がる。そのまま curl するとアーム引きでバケットが
+    // 排土板（blade_link）に引っかかり旋回不能（var2〜4）となり、着地の衝撃力も約 2.5 倍に増える。
+    // p3 実測で刃先深さと掘削数が伸びてまだ浮かない -10° で止め、実機同様に無理に車体を持ち上げないようにする。
+    const float BoomDownMaxPitchDeg = 10.0f;
     const float CurlSeconds = 3.0f;
     const float BoomUpSeconds = 2.5f;
     const float PreSwingRestSeconds = 1.0f;
@@ -411,6 +417,7 @@ public class Tb20eDigSwingTest : MonoBehaviour
             case "boom_down":
                 boomLever = soilRest ? restLever : BoomDownLever;
                 if ((soilRest && restContact && soilSettings != null && soilSettings.diagContactCalls > 0) ||
+                    (!soilRest && probe.PitchFrontDownDeg() <= -BoomDownMaxPitchDeg) ||
                     groundY - tip.position.y >= (soilRest ? restDepthMeters : DigDepthMeters) || inPhase >= (soilRest ? 3f * BoomDownMaxSeconds : BoomDownMaxSeconds)) Next(soilRest ? (restPressSeconds > 0f ? "press" : "soilrest") : "curl", t);
                 return true;
             case "press":
