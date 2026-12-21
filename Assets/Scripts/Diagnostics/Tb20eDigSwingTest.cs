@@ -150,6 +150,8 @@ public class Tb20eDigSwingTest : MonoBehaviour
     float maxBoomDriveRest, lastBoomDriveRest, maxTiltRest, maxPitchRest;
     float boomUpSeconds = BoomUpSeconds, bucketCurlLever = BucketCurlLever, curlSeconds = CurlSeconds;
     bool dropSoil, noDeposit, freezeTerrain, freezeLastOnly, freezePeriodicOnly, blockDig, blockDeposit;
+    bool captureShots;
+    Vector3 chassisStartPos, chassisStartForward, chassisStartRight;
     bool digDrive;
     Tb20eCrawlerTracks crawlerTracks;
     DiffDriveController diffDrive;
@@ -201,9 +203,13 @@ public class Tb20eDigSwingTest : MonoBehaviour
             executeTwist = typeof(DiffDriveController).GetMethod("ExecuteTwist", BindingFlags.NonPublic | BindingFlags.Instance);
         groundY = terrain ? terrain.SampleHeight(chassis.position) + terrain.transform.position.y : chassis.position.y;
         swingStartDeg = swingBody.jointPosition[0] * Mathf.Rad2Deg;
+        chassisStartPos = chassis.position;
+        chassisStartForward = chassis.transform.forward;
+        chassisStartRight = chassis.transform.right;
         chassisYawStartDeg = chassis.rotation.eulerAngles.y;
 
         // 2. ラベルの比較用指定をこの Play の間だけ当てる
+        captureShots = label.Contains("_shot");
         dropSoil = label.Contains("_dropsoil");
         // "_digdrive": 掘削・ブーム上げ・待ちの後に旋回せず前進して掘った穴の近くへ乗り入れ、
         // 走行開始時の履帯用地形同期（travel_sync）と段差通過時の傾き・ヨーを確かめる。
@@ -255,6 +261,10 @@ public class Tb20eDigSwingTest : MonoBehaviour
             foreach (var soil in FindObjectsOfType<SoilParticleSettings>())
                 soil.SetSeparateTrackTerrain(false);
         // "_ttquiet": 履帯用地形の同期を、走行開始時のみではなく静止後の自動コピーも有効にして比べる。
+        // "_nodugpaint": 掘削・堆積の alphamap 塗り（paintModifiedTerrain）を切ってフレーム時間等を比べる。
+        if (label.Contains("_nodugpaint"))
+            foreach (var soil in FindObjectsOfType<SoilParticleSettings>())
+                soil.paintModifiedTerrain = false;
         if (label.Contains("_ttquiet"))
             foreach (var soil in FindObjectsOfType<SoilParticleSettings>())
                 soil.syncTrackTerrainOnlyOnTravelStart = false;
@@ -304,6 +314,11 @@ public class Tb20eDigSwingTest : MonoBehaviour
                                 "boom_deg,arm_deg,bucket_deg,payload_rocks,payload_mass_kg,total_rocks,com_fwd_m,com_lat_m," +
                                 "terrain_left_front_m,terrain_left_rear_m,terrain_right_front_m,terrain_right_rear_m," +
                                 "swing_drive_force_Nm,swing_holding,swing_block,soil_sync,soil_rocks,soil_modify,soil_psync,settled_s,mach_lin,mach_ang,boom_swing_deg\n");
+        if (captureShots)
+        {
+            WriteTerrainInfo();
+            CaptureTerrainShots("before");
+        }
         Debug.Log($"Tb20eDigSwingTest[{label}]: start\n{DriveReport()}");
     }
 
@@ -729,7 +744,12 @@ public class Tb20eDigSwingTest : MonoBehaviour
         const double scale = 1.0;
         for (int phase = 0; phase < 2; phase++)
         {
-            if (phase == 1) soilSettings.DiagDepositAllNow();
+            if (captureShots && phase == 0) CaptureTerrainShots("end");
+            if (phase == 1)
+            {
+                soilSettings.DiagDepositAllNow();
+                if (captureShots) CaptureTerrainShots("after_return");
+            }
             double dvPhys = soilSettings.DiagTerrainVolumeChange(out double dvGpu);
             double fraction = soilSettings.HardnessActive ? soilSettings.DiagPendingParticleVolume() : 0.0;
             double notReturned = soilSettings.DiagParticleHeldVolume() + soilSettings.diagDiscardedUnderBodyM3 + fraction;
@@ -789,6 +809,8 @@ public class Tb20eDigSwingTest : MonoBehaviour
                                $"contact_calls={soilSettings.diagContactCalls} max_contact_force_N={F(soilSettings.diagMaxContactForceN)} below_threshold_calls={soilSettings.diagBelowThresholdCalls}");
         if (soilSettings != null)
             summary.AppendLine(soilSettings.DiagTrackTerrainSummary());
+        if (soilSettings != null)
+            summary.AppendLine(soilSettings.DiagDugPaintSummary());
         if (digDrive)
             summary.AppendLine($"dig_drive forward_m={F(digDriveForwardM)} max_tilt_deg={F(digDriveMaxTiltDeg)} max_roll_deg={F(digDriveMaxRollDeg)} " +
                                $"max_pitch_deg={F(digDriveMaxPitchDeg)} max_yaw_rate_degps={F(digDriveMaxYawRateDegps)}");
@@ -841,6 +863,92 @@ public class Tb20eDigSwingTest : MonoBehaviour
         twist.linear.x = linear;
         twist.angular.z = angular;
         executeTwist.Invoke(diffDrive, new object[] { twist });
+    }
+
+    /// <summary>
+    /// 現在の TerrainData のレイヤー・alphamap 構成をログとファイルへ書く（_shot 時のみ）。
+    /// 実行時にどの層が使われているかを現物確認するための診断。
+    /// </summary>
+    void WriteTerrainInfo()
+    {
+        if (terrain == null || terrain.terrainData == null) return;
+        var td = terrain.terrainData;
+        var sb = new StringBuilder();
+        sb.AppendLine($"terrain_name={terrain.name} data_name={td.name} size={td.size} heightmap_res={td.heightmapResolution} alphamap_res={td.alphamapResolution} alphamap_layers={td.alphamapLayers}");
+        var layers = td.terrainLayers;
+        sb.AppendLine($"layer_count={(layers != null ? layers.Length : 0)}");
+        if (layers != null)
+        {
+            for (int i = 0; i < layers.Length; i++)
+            {
+                var l = layers[i];
+                if (l == null) { sb.AppendLine($"layer[{i}]=null"); continue; }
+                sb.AppendLine($"layer[{i}] name={l.name} diffuse={(l.diffuseTexture != null ? l.diffuseTexture.name : "null")} normal={(l.normalMapTexture != null ? l.normalMapTexture.name : "null")} mask={(l.maskMapTexture != null ? l.maskMapTexture.name : "null")} tile={l.tileSize} remapMin={l.diffuseRemapMin} remapMax={l.diffuseRemapMax} smooth={F(l.smoothness)} metallic={F(l.metallic)}");
+            }
+        }
+        Directory.CreateDirectory(BridgeDir);
+        File.WriteAllText(Path.Combine(BridgeDir, $"terrain_info_{label}.txt"), sb.ToString());
+        Debug.Log($"Tb20eDigSwingTest[{label}] terrain info:\n{sb}");
+    }
+
+    /// <summary>
+    /// 掘削・放土範囲を固定のワールド座標（Play 開始時の機体基準）から RenderTexture に描いて PNG 保存する。
+    /// 変更前後で完全に同じ視点・画角を保つために開始時の姿勢でカメラ位置を決める。
+    /// </summary>
+    void CaptureTerrainShots(string tag)
+    {
+        if (terrain == null) return;
+        Directory.CreateDirectory(BridgeDir);
+        // 掘削点（前方 約 2.0 m）と機体を中央に収めるため、車体中心から前方 1.6 m を注視点にする。
+        Vector3 focus = new Vector3(chassisStartPos.x, groundY, chassisStartPos.z) + chassisStartForward * 1.6f;
+
+        // 真上（正射影）: 掘削セルと堆積セルの範囲・色味を歪みなく比較する。
+        RenderCameraToPng(
+            focus + Vector3.up * 8.0f,
+            Quaternion.Euler(90f, chassisYawStartDeg, 0f),
+            true, 3.2f, 50f, 1024, 1024,
+            Path.Combine(BridgeDir, $"shot_{label}_{tag}_top.png"));
+
+        // 斜め俯瞰（透視投影）: 穴の深さ・盛り上がり・バケット位置を合わせて確認する。
+        Vector3 obliquePos = focus + chassisStartForward * 2.8f + chassisStartRight * 3.4f + Vector3.up * 3.2f;
+        Quaternion obliqueRot = Quaternion.LookRotation((focus + Vector3.up * 0.2f) - obliquePos, Vector3.up);
+        RenderCameraToPng(
+            obliquePos, obliqueRot,
+            false, 0f, 48f, 1024, 768,
+            Path.Combine(BridgeDir, $"shot_{label}_{tag}_oblique.png"));
+    }
+
+    /// <summary>指定姿勢に一時カメラを置いて RenderTexture 経由で PNG を保存し、後片付けする。</summary>
+    void RenderCameraToPng(Vector3 pos, Quaternion rot, bool ortho, float orthoSize, float fov, int width, int height, string outPath)
+    {
+        var camObj = new GameObject("Tb20eTempShotCam");
+        camObj.transform.SetPositionAndRotation(pos, rot);
+        var cam = camObj.AddComponent<Camera>();
+        cam.enabled = false;
+        cam.orthographic = ortho;
+        cam.orthographicSize = orthoSize;
+        cam.fieldOfView = fov;
+        cam.nearClipPlane = 0.05f;
+        cam.farClipPlane = 100f;
+        cam.clearFlags = CameraClearFlags.SolidColor;
+        cam.backgroundColor = new Color(0.55f, 0.65f, 0.78f, 1f);
+
+        var rt = new RenderTexture(width, height, 24, RenderTextureFormat.ARGB32);
+        var prevRT = RenderTexture.active;
+        cam.targetTexture = rt;
+        cam.Render();
+        RenderTexture.active = rt;
+        var tex = new Texture2D(width, height, TextureFormat.RGB24, false);
+        tex.ReadPixels(new Rect(0, 0, width, height), 0, 0);
+        tex.Apply();
+        File.WriteAllBytes(outPath, tex.EncodeToPNG());
+
+        cam.targetTexture = null;
+        RenderTexture.active = prevRT;
+        Destroy(tex);
+        Destroy(rt);
+        Destroy(camObj);
+        Debug.Log($"Tb20eDigSwingTest[{label}] saved shot: {outPath}");
     }
 
     static Transform FindDeep(Transform root, string name)
