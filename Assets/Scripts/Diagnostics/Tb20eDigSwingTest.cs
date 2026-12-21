@@ -188,7 +188,8 @@ public class Tb20eDigSwingTest : MonoBehaviour
         freezeLastOnly = label.Contains("_freezelast") || label.Contains("_freezesync");
         freezePeriodicOnly = label.Contains("_freezesync");
         blockDig = label.Contains("_blockdig");
-        foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.diagRecordModify = true;
+        foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) { soil.diagRecordModify = true; soil.diagRecordWait = true; }
+        frameRecordStart = Time.realtimeSinceStartup + FrameRecordSkipSeconds;
         blockDeposit = label.Contains("_blockdep");
         if (label.Contains("_nodefer")) foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.deferDepositWhileMachineMoves = false;
         if (label.Contains("_defer")) foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.deferDepositWhileMachineMoves = true;
@@ -265,6 +266,46 @@ public class Tb20eDigSwingTest : MonoBehaviour
                                 "terrain_left_front_m,terrain_left_rear_m,terrain_right_front_m,terrain_right_rear_m," +
                                 "swing_drive_force_Nm,swing_holding,swing_block,soil_sync,soil_rocks,soil_modify,soil_psync,settled_s,mach_lin,mach_ang,boom_swing_deg\n");
         Debug.Log($"Tb20eDigSwingTest[{label}]: start\n{DriveReport()}");
+    }
+
+    // フレーム処理時間の記録（2026-12-21 追加）。Play 開始直後はシェーダーや物理の初期化で長いフレームが出るので、
+    // 開始から FrameRecordSkipSeconds 後（待機の最初の 2 s が終わってから）のフレームだけ数える。
+    // 50 ms を超えるフレームの数は、2026-12-18 に粒数（particleVolumeMultiplier・maxActiveParticles）を決めた時の基準と同じ見方。
+    const float FrameRecordSkipSeconds = 2.0f;
+    float frameRecordStart = float.PositiveInfinity;
+    readonly System.Collections.Generic.List<float> frameMs = new System.Collections.Generic.List<float>();
+
+    void Update()
+    {
+        if (Time.realtimeSinceStartup >= frameRecordStart) frameMs.Add(Time.unscaledDeltaTime * 1000f);
+    }
+
+    /// <summary>フレーム時間の要約 1 行（平均・99 パーセンタイル・最大 [ms]、33 ms 超・50 ms 超の回数）。</summary>
+    string FrameTimeReport()
+    {
+        if (frameMs.Count == 0) return "frame_time frames=0";
+        var sorted = new System.Collections.Generic.List<float>(frameMs);
+        sorted.Sort();
+        float sum = 0f; int over33 = 0, over50 = 0;
+        foreach (float m in sorted) { sum += m; if (m > 33.4f) over33++; if (m > 50f) over50++; }
+        return $"frame_time frames={sorted.Count} mean_ms={F(sum / sorted.Count)} p99_ms={F(sorted[Mathf.Min(sorted.Count - 1, (int)(sorted.Count * 0.99f))])} max_ms={F(sorted[sorted.Count - 1])} over33ms={over33} over50ms={over50}";
+    }
+
+    /// <summary>粒が地形へ戻らず待っていた時間の内訳 1〜2 行（粒の存在時間の合計に対する % 付き）。</summary>
+    string WaitBreakdownReport()
+    {
+        var s = soilSettings;
+        string[] names = { "ready", "young_1.5s", "fast", "far_from_surface", "near_bucket_0.65m", "bucket_column", "machine_moving" };
+        double total = s.diagWaitQueuedSeconds;
+        foreach (double d in s.diagWaitFirstSeconds) total += d;
+        var first = new StringBuilder(); var any = new StringBuilder();
+        for (int i = 0; i < names.Length; i++)
+        {
+            first.Append($" {names[i]}={F((float)s.diagWaitFirstSeconds[i])}s({F((float)(total > 0 ? s.diagWaitFirstSeconds[i] / total * 100 : 0))}%)");
+            if (i > 0) any.Append($" {names[i]}={F((float)s.diagWaitAnySeconds[i])}s");
+        }
+        return $"wait_breakdown_first rock_seconds_total={F((float)total)}{first} queued={F((float)s.diagWaitQueuedSeconds)}s evicted_count={s.diagEvictCount}\n" +
+               $"wait_breakdown_any{any}";
     }
 
     void FixedUpdate()
@@ -681,6 +722,8 @@ public class Tb20eDigSwingTest : MonoBehaviour
             summary.AppendLine($"deposit swing_travel_only={soilSettings.settleCheckSwingAndTravelOnly} settle_s={F(soilSettings.deferredDepositSettleSeconds)} count={soilSettings.diagDepositCount} " +
                                $"age_mean_s={F(soilSettings.diagDepositCount > 0 ? (float)(soilSettings.diagDepositAgeSum / soilSettings.diagDepositCount) : float.NaN)} age_max_s={F(soilSettings.diagDepositAgeMax)} rocks_left={SoilRockCount()}");
         if (soilSettings != null)
+            summary.AppendLine(WaitBreakdownReport());
+        if (soilSettings != null)
             summary.AppendLine($"edge require={soilSettings.requireEdgeEntry} pressure_kpa={F(soilSettings.edgePenetrationPressureKPa)} max_kpa={F(soilSettings.diagMaxEdgePressureKPa)} " +
                                $"accepted={soilSettings.diagEdgeAccepted} rej_not_edge={soilSettings.diagEdgeRejectNotEdge} rej_angle={soilSettings.diagEdgeRejectAngle} rej_pressure={soilSettings.diagEdgeRejectPressure}");
         if (soilRest)
@@ -689,6 +732,7 @@ public class Tb20eDigSwingTest : MonoBehaviour
                            $"roll_max_dev_hold_deg={F(maxRollDevHold)} roll_final_deg={F(finalRoll)} roll_settle_s={F(settle)} " +
                            $"pitch_max_dev_swing_deg={F(maxPitchDevSwing)} pitch_max_dev_hold_deg={F(maxPitchDevHold)}");
         if (soilSettings != null) summary.Append(VolumeBalanceReport());
+        summary.AppendLine(FrameTimeReport());
         if (boomSwingBody != null)
             summary.AppendLine($"boom_swing stiffness={F(boomSwingBody.xDrive.stiffness)} damping={F(boomSwingBody.xDrive.damping)} " +
                                $"ref_deg={F(boomSwingRefDeg)} max_dev_deg={F(boomSwingMaxDevDeg)} max_dev_swing_hold_deg={F(boomSwingMaxDevSwingDeg)} final_deg={F(BoomSwingDeg())}");

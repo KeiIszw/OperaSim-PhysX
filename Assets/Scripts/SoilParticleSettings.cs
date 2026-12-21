@@ -264,6 +264,17 @@ public class SoilParticleSettings : MonoBehaviour
     [System.NonSerialized] public int diagDepositCount;
     [System.NonSerialized] public double diagDepositAgeSum;
     [System.NonSerialized] public float diagDepositAgeMax;
+
+    /// <summary>粒が地形へ戻らず待っている理由（診断用）。ClassifyDepositWait が上から順に調べ、最初に当てはまったもの。</summary>
+    public enum DepositWait { Ready, Young, Fast, FarFromSurface, NearBucket, BucketColumn, MachineMoving }
+    // 2026-12-21 追加: 粒が地形へ戻るまでの待ち時間の内訳を測る。粒 1 個が 1 物理更新ぶん待つたびに、その理由の秒数へ足す。
+    // First は上の順で最初に当てはまった理由だけ（合計 ＝ 粒の存在時間の合計）。Any は当てはまった理由すべて（重なりあり）。
+    [System.NonSerialized] public bool diagRecordWait;
+    [System.NonSerialized] public readonly double[] diagWaitFirstSeconds = new double[7];
+    [System.NonSerialized] public readonly double[] diagWaitAnySeconds = new double[7];
+    [System.NonSerialized] public double diagWaitQueuedSeconds;
+    // maxActiveParticles を超えて、古い粒を押し出して戻した回数
+    [System.NonSerialized] public int diagEvictCount;
     private bool terrainHeightmapDirty = false;
     private float depositGraceRemainingSeconds = 0.0f;
     private int consecutiveMovingSteps = 0;
@@ -914,7 +925,62 @@ public class SoilParticleSettings : MonoBehaviour
                 i++;
                 continue;
             }
+            diagEvictCount++;
             DepositOrQueueParticle(oldRock, "deposit_evict");
+        }
+    }
+
+    /// <summary>
+    /// 粒が今の物理更新で地形へ戻らない理由を、戻す条件を調べる順（RockObjectDetector.FixedUpdate → OnRockTerrainCollision）に返す。
+    /// any が非 null の時は、各理由が当てはまるかを別々に any へ書く（重なりを数えるため）。診断用で、粒の状態は変えない。
+    /// </summary>
+    private DepositWait ClassifyDepositWait(GameObject rock, bool[] any)
+    {
+        var det = rock.GetComponent<RockObjectDetector>();
+        Vector3 pos = rock.transform.position;
+        if (det == null) return DepositWait.Ready;
+        if (IsRockUnderground(pos, det.pos_last_terrain_collision)) return DepositWait.Ready;
+        var rb = rock.GetComponent<Rigidbody>();
+        float velSq = rb != null ? rb.velocity.sqrMagnitude : 0.0f;
+        bool young = Time.timeAsDouble - det.timecreated <= 1.5;
+        bool fast = velSq >= 0.2f;
+        bool far = !(Vector3.Distance(pos, det.pos_last_terrain_collision) < 0.1f || IsNearTerrainForDeposit(pos));
+        bool nearBucket = false, column = false;
+        foreach (var bucket in buckets)
+        {
+            if (bucket == null) continue;
+            if (Vector3.Distance(bucket.transform.position, pos) < Mathf.Max(0.0f, bucketKeepDistance)) nearBucket = true;
+            if (settleCheckSwingAndTravelOnly && IsInsideBucketBounds(bucket, pos)) column = true;
+        }
+        bool moving = deferDepositWhileMachineMoves && !IsMachineSettled();
+        if (any != null)
+        {
+            any[(int)DepositWait.Young] = young; any[(int)DepositWait.Fast] = fast; any[(int)DepositWait.FarFromSurface] = far;
+            any[(int)DepositWait.NearBucket] = nearBucket; any[(int)DepositWait.BucketColumn] = column; any[(int)DepositWait.MachineMoving] = moving;
+        }
+        if (young) return DepositWait.Young;
+        if (fast) return DepositWait.Fast;
+        if (far) return DepositWait.FarFromSurface;
+        if (nearBucket) return DepositWait.NearBucket;
+        if (column) return DepositWait.BucketColumn;
+        if (moving) return DepositWait.MachineMoving;
+        return DepositWait.Ready;
+    }
+
+    private readonly bool[] diagWaitAnyScratch = new bool[7];
+    /// <summary>毎物理更新、残っている粒それぞれの待ち理由を diagWait*Seconds へ足す（diagRecordWait の時だけ）。</summary>
+    private void DiagAccumulateWait()
+    {
+        double dt = Time.fixedDeltaTime;
+        diagWaitQueuedSeconds += pendingDeposits.Count * dt;
+        foreach (var rock in rocks)
+        {
+            if (rock == null) continue;
+            System.Array.Clear(diagWaitAnyScratch, 0, diagWaitAnyScratch.Length);
+            var first = ClassifyDepositWait(rock, diagWaitAnyScratch);
+            diagWaitFirstSeconds[(int)first] += dt;
+            for (int i = 1; i < diagWaitAnyScratch.Length; i++)
+                if (diagWaitAnyScratch[i]) diagWaitAnySeconds[i] += dt;
         }
     }
 
@@ -1679,6 +1745,7 @@ public class SoilParticleSettings : MonoBehaviour
 
         UpdateStickForce();
         UpdateMachineSettled();
+        if (diagRecordWait) DiagAccumulateWait();
         if (!deferDepositWhileMachineMoves || IsMachineSettled())
             FlushSettledDepositsBatch();
 
