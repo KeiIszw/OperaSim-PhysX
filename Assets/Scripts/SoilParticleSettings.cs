@@ -288,6 +288,59 @@ public class SoilParticleSettings : MonoBehaviour
     /// <summary>履帯専用の非描画 TerrainCollider が現在有効か。</summary>
     public bool TrackTerrainActive => trackTerrainCollider != null && trackTerrainCollider.enabled;
 
+    // ---- 掘削・堆積箇所の見た目変更（2026-12-21 追加）----
+    // 掘った所と土を戻した所が元の地面と同化して見分けにくいため、ModifyTerrain で書き換えたセルの
+    // alphamap（splatmap）に暗い土の TerrainLayer を塗る。alphamap は見た目だけで TerrainCollider を
+    // 書き換えないため、履帯接触の再構築は起きない。Awake で複製した実行時 TerrainData に層を追加するので、
+    // 元の地形アセット（Assets/Terrains/New Terrain.asset）には塗った結果も追加した層も残らない。
+    [Header("掘削・堆積箇所のテクスチャ変更")]
+    [Tooltip("true の時、掘削・粒の戻し（ModifyTerrain）で書き換えた場所の見た目を暗い土の TerrainLayer で塗る。" +
+             "既定は false（HttpScene など既存シーンへの影響を避けるため）")]
+    public bool paintModifiedTerrain = false;
+
+    [Tooltip("掘削・堆積箇所に塗る TerrainLayer（任意）。未指定なら実行時に暗い土の層を自動生成する")]
+    public TerrainLayer dugSoilLayer = null;
+
+    [Tooltip("dugSoilLayer 未指定時に土台として使うテクスチャ（任意）。未指定なら地形の既存レイヤーを使う")]
+    public Texture2D dugSoilBaseTexture = null;
+
+    [Tooltip("自動生成する暗い土レイヤーへ乗算する色（Gamma 色空間の sRGB 乗算）")]
+    public Color dugSoilTint = new Color(0.62f, 0.48f, 0.34f, 1.0f);
+
+    [Tooltip("自動生成する暗い土レイヤーのタイルサイズ [m]")]
+    public Vector2 dugSoilTileSize = new Vector2(2.0f, 2.0f);
+
+    [Tooltip("中心で dugSoilMaxWeight として塗る半径 [alphamap セル]。Dig.compute の 3x3 掘削を覆う目安")]
+    public float dugSoilBrushRadiusCells = 1.2f;
+
+    [Tooltip("中心の外側で元の地面へ滑らかにぼかす幅 [alphamap セル]")]
+    public float dugSoilFadeCells = 1.8f;
+
+    [Tooltip("塗った範囲の暗い土レイヤーの重み上限（0〜1）")]
+    [Range(0f, 1f)]
+    public float dugSoilMaxWeight = 1.0f;
+
+    // 実行時に生成する暗い土テクスチャの解像度。2048px の元テクスチャをそのまま読み戻すと起動が重くメモリも食うため縮小する。
+    private const int DugSoilRuntimeTextureSize = 512;
+
+    private TerrainData visualTerrainDataForPaint = null;
+    private TerrainLayer runtimeDugLayer = null;
+    private Texture2D runtimeDugTexture = null;
+    private int dugSoilLayerIndex = -1;
+    private int alphamapWidth = 0;
+    private int alphamapHeight = 0;
+    private int alphamapLayerCount = 0;
+    private float[,,] cachedAlphamaps = null;
+    private bool hasPendingAlphamapDirty = false;
+    private int alphaDirtyMinX, alphaDirtyMinY, alphaDirtyMaxX, alphaDirtyMaxY;
+    private bool suppressTerrainPaint = false;
+
+    [System.NonSerialized] public int diagAlphamapFlushCount;
+    [System.NonSerialized] public int diagAlphamapCellsMarked;
+    [System.NonSerialized] public int diagAlphamapPixelsChanged;
+    [System.NonSerialized] public int diagAlphamapDirtyRectCellsTotal;
+    [System.NonSerialized] public double diagAlphamapFlushMsMax;
+
     [Tooltip("heightmapを同期する間隔(秒)")]
     public float syncPeriod = 1.0f;
 
@@ -1910,6 +1963,7 @@ public class SoilParticleSettings : MonoBehaviour
             Destroy(runtimeRockMaterial);
             runtimeRockMaterial = null;
         }
+        TeardownDugTerrainPaint();
     }
 
     void UpdateStickForce()
@@ -2024,6 +2078,7 @@ public class SoilParticleSettings : MonoBehaviour
         cs.SetTexture(thermalKernelIdx, "Sediment", sedimentRT);
 
         SetupTrackTerrain();
+        SetupDugTerrainPaint();
         timeElapsed = 0.0f;
     }
 
@@ -2074,6 +2129,312 @@ public class SoilParticleSettings : MonoBehaviour
     /// 診断用。点 p で ModifyTerrain(−v) と ModifyTerrain(+v) を 1 回ずつ行い、周り 7×7 セルの TerrainData の高さ [m] が
     /// どう変わったかを返す（掘る側と戻す側の非対称・下限の切り捨てを見る）。最後に元の高さへ戻す。
     /// </summary>
+    /// <summary>
+    /// 掘削・堆積箇所を暗い土で塗るための TerrainLayer と alphamap キャッシュを初期化する。
+    /// SetupTrackTerrain() の後に呼ぶことで、非描画の履帯専用地形には余分な層を複製しない。
+    /// TerrainTiler 使用時はタイル単位の alphamap 管理と干渉するため無効にする。
+    /// </summary>
+    private void SetupDugTerrainPaint()
+    {
+        dugSoilLayerIndex = -1;
+        cachedAlphamaps = null;
+        hasPendingAlphamapDirty = false;
+        visualTerrainDataForPaint = null;
+
+        if (!paintModifiedTerrain || tiler != null)
+            return;
+
+        var terrain = GetComponent<Terrain>();
+        if (terrain == null || terrain.terrainData == null)
+            return;
+
+        var terrainData = terrain.terrainData;
+        var currentLayers = terrainData.terrainLayers ?? new TerrainLayer[0];
+
+        // 1. 使用する TerrainLayer を確定する（既存レイヤーに同じものがあれば再利用する）。
+        TerrainLayer targetLayer = dugSoilLayer;
+        if (targetLayer == null)
+        {
+            targetLayer = BuildRuntimeDugSoilLayer(currentLayers);
+            if (targetLayer == null)
+            {
+                Debug.LogWarning("[SoilParticleSettings] 暗い土の TerrainLayer を作成できなかったため地形の色変更を無効化します");
+                return;
+            }
+        }
+
+        int existingIndex = -1;
+        for (int i = 0; i < currentLayers.Length; i++)
+        {
+            if (currentLayers[i] == targetLayer)
+            {
+                existingIndex = i;
+                break;
+            }
+        }
+
+        if (existingIndex >= 0)
+        {
+            dugSoilLayerIndex = existingIndex;
+        }
+        else
+        {
+            var newLayers = new TerrainLayer[currentLayers.Length + 1];
+            Array.Copy(currentLayers, newLayers, currentLayers.Length);
+            newLayers[currentLayers.Length] = targetLayer;
+            terrainData.terrainLayers = newLayers;
+            dugSoilLayerIndex = currentLayers.Length;
+        }
+
+        // 2. alphamap を起動時に 1 回だけキャッシュし、毎ステップの GetAlphamaps を避ける。
+        alphamapWidth = terrainData.alphamapWidth;
+        alphamapHeight = terrainData.alphamapHeight;
+        alphamapLayerCount = terrainData.alphamapLayers;
+        if (alphamapWidth <= 0 || alphamapHeight <= 0 || dugSoilLayerIndex < 0 || dugSoilLayerIndex >= alphamapLayerCount)
+        {
+            Debug.LogWarning($"[SoilParticleSettings] alphamap 構成が不正なため色変更を無効化します (w={alphamapWidth}, h={alphamapHeight}, layers={alphamapLayerCount}, idx={dugSoilLayerIndex})");
+            dugSoilLayerIndex = -1;
+            return;
+        }
+
+        cachedAlphamaps = terrainData.GetAlphamaps(0, 0, alphamapWidth, alphamapHeight);
+        visualTerrainDataForPaint = terrainData;
+        Debug.Log($"[SoilParticleSettings] 掘削・堆積テクスチャ変更を有効化: layer[{dugSoilLayerIndex}]={targetLayer.name}, alphamap={alphamapWidth}x{alphamapHeight}x{alphamapLayerCount}, tile={targetLayer.tileSize}");
+    }
+
+    /// <summary>
+    /// 既存テクスチャを GPU 経由で縮小読み戻しし、sRGB 乗算で暗い土の実行時 TerrainLayer を生成する。
+    /// プロジェクト内テクスチャは isReadable=0 のままなので、.meta を変更せずに扱うため RenderTexture 経由で読む。
+    /// </summary>
+    private TerrainLayer BuildRuntimeDugSoilLayer(TerrainLayer[] existingLayers)
+    {
+        Texture2D source = dugSoilBaseTexture;
+        if (source == null && existingLayers != null)
+        {
+            for (int i = existingLayers.Length - 1; i >= 0; i--)
+            {
+                if (existingLayers[i] != null && existingLayers[i].diffuseTexture != null)
+                {
+                    source = existingLayers[i].diffuseTexture;
+                    break;
+                }
+            }
+        }
+        if (source == null)
+            source = Texture2D.whiteTexture;
+
+        int size = DugSoilRuntimeTextureSize;
+        var rt = new RenderTexture(size, size, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+        RenderTexture prevRT = RenderTexture.active;
+        Texture2D tex = null;
+        try
+        {
+            Graphics.Blit(source, rt);
+            RenderTexture.active = rt;
+            tex = new Texture2D(size, size, TextureFormat.RGBA32, true, false);
+            tex.ReadPixels(new Rect(0, 0, size, size), 0, 0);
+
+            // プロジェクトは Gamma 色空間（m_ActiveColorSpace=0）のため、そのままの sRGB 乗算で狙った暗さになる。
+            var pixels = tex.GetPixels32();
+            byte tr = (byte)Mathf.Clamp(Mathf.RoundToInt(dugSoilTint.r * 255f), 0, 255);
+            byte tg = (byte)Mathf.Clamp(Mathf.RoundToInt(dugSoilTint.g * 255f), 0, 255);
+            byte tb = (byte)Mathf.Clamp(Mathf.RoundToInt(dugSoilTint.b * 255f), 0, 255);
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                var p = pixels[i];
+                pixels[i] = new Color32(
+                    (byte)((p.r * tr) / 255),
+                    (byte)((p.g * tg) / 255),
+                    (byte)((p.b * tb) / 255),
+                    255);
+            }
+            tex.SetPixels32(pixels);
+            tex.wrapMode = TextureWrapMode.Repeat;
+            tex.filterMode = FilterMode.Bilinear;
+            tex.Apply(true, true);
+        }
+        finally
+        {
+            RenderTexture.active = prevRT;
+            rt.Release();
+            Destroy(rt);
+        }
+
+        if (runtimeDugTexture != null) Destroy(runtimeDugTexture);
+        if (runtimeDugLayer != null) Destroy(runtimeDugLayer);
+        runtimeDugTexture = tex;
+        runtimeDugTexture.name = "DugSoilTex (runtime)";
+
+        runtimeDugLayer = new TerrainLayer
+        {
+            name = "DugSoil (runtime)",
+            diffuseTexture = runtimeDugTexture,
+            tileSize = new Vector2(Mathf.Max(0.1f, dugSoilTileSize.x), Mathf.Max(0.1f, dugSoilTileSize.y)),
+            specular = Color.black,
+            metallic = 0f,
+            smoothness = 0f
+        };
+        return runtimeDugLayer;
+    }
+
+    /// <summary>
+    /// ModifyTerrain で書き換えたワールド座標の周囲を alphamap キャッシュ上で暗い土へ塗り、dirty 範囲だけ記録する。
+    /// 実際の SetAlphamaps 呼び出しは物理更新 1 回あたり最大 1 回にまとめるため、ここでは GPU 転送を行わない。
+    /// </summary>
+    private void MarkDugTerrainAlphamap(Vector3 worldPoint)
+    {
+        if (!paintModifiedTerrain || suppressTerrainPaint || dugSoilLayerIndex < 0 || cachedAlphamaps == null || visualTerrainDataForPaint == null)
+            return;
+        if (dugSoilMaxWeight <= 0f)
+            return;
+
+        Vector3 size = visualTerrainDataForPaint.size;
+        if (size.x <= 0f || size.z <= 0f)
+            return;
+
+        Vector3 rel = worldPoint - transform.position;
+        float fx = Mathf.Clamp(rel.x / size.x * (alphamapWidth - 1), 0f, alphamapWidth - 1);
+        float fy = Mathf.Clamp(rel.z / size.z * (alphamapHeight - 1), 0f, alphamapHeight - 1);
+
+        float coreR = Mathf.Max(0f, dugSoilBrushRadiusCells);
+        float fadeW = Mathf.Max(0f, dugSoilFadeCells);
+        float totalR = coreR + fadeW;
+        if (totalR <= 0f)
+            return;
+
+        int xMin = Mathf.Max(0, Mathf.FloorToInt(fx - totalR));
+        int xMax = Mathf.Min(alphamapWidth - 1, Mathf.CeilToInt(fx + totalR));
+        int yMin = Mathf.Max(0, Mathf.FloorToInt(fy - totalR));
+        int yMax = Mathf.Min(alphamapHeight - 1, Mathf.CeilToInt(fy + totalR));
+
+        diagAlphamapCellsMarked++;
+
+        // Unity の alphamap 配列の添字順は [y(z), x, layer]。
+        for (int y = yMin; y <= yMax; y++)
+        {
+            float dy = y - fy;
+            for (int x = xMin; x <= xMax; x++)
+            {
+                float dx = x - fx;
+                float dist = Mathf.Sqrt(dx * dx + dy * dy);
+                if (dist > totalR)
+                    continue;
+
+                float weight;
+                if (dist <= coreR || fadeW <= 1e-5f)
+                {
+                    weight = dugSoilMaxWeight;
+                }
+                else
+                {
+                    float t = Mathf.Clamp01((dist - coreR) / fadeW);
+                    float smooth = t * t * (3f - 2f * t);
+                    weight = dugSoilMaxWeight * (1f - smooth);
+                }
+
+                float cur = cachedAlphamaps[y, x, dugSoilLayerIndex];
+                if (weight <= cur + 0.001f)
+                    continue;
+
+                // 他層の重み比率を保ったまま合計が 1 になるよう正規化する。
+                float otherSum = 1f - cur;
+                if (otherSum > 1e-5f)
+                {
+                    float scale = (1f - weight) / otherSum;
+                    for (int l = 0; l < alphamapLayerCount; l++)
+                    {
+                        if (l == dugSoilLayerIndex) continue;
+                        cachedAlphamaps[y, x, l] *= scale;
+                    }
+                }
+                else
+                {
+                    for (int l = 0; l < alphamapLayerCount; l++)
+                    {
+                        if (l == dugSoilLayerIndex) continue;
+                        cachedAlphamaps[y, x, l] = 0f;
+                    }
+                    if (weight < 1f && alphamapLayerCount > 1)
+                    {
+                        int fallback = dugSoilLayerIndex == 0 ? 1 : 0;
+                        cachedAlphamaps[y, x, fallback] = 1f - weight;
+                    }
+                }
+                cachedAlphamaps[y, x, dugSoilLayerIndex] = weight;
+                diagAlphamapPixelsChanged++;
+
+                if (!hasPendingAlphamapDirty)
+                {
+                    alphaDirtyMinX = alphaDirtyMaxX = x;
+                    alphaDirtyMinY = alphaDirtyMaxY = y;
+                    hasPendingAlphamapDirty = true;
+                }
+                else
+                {
+                    if (x < alphaDirtyMinX) alphaDirtyMinX = x;
+                    if (x > alphaDirtyMaxX) alphaDirtyMaxX = x;
+                    if (y < alphaDirtyMinY) alphaDirtyMinY = y;
+                    if (y > alphaDirtyMaxY) alphaDirtyMaxY = y;
+                }
+            }
+        }
+    }
+
+    /// <summary>貯めていた alphamap の dirty 矩形を 1 回の SetAlphamaps で反映する。</summary>
+    private void FlushDugTerrainAlphamaps()
+    {
+        if (!paintModifiedTerrain || !hasPendingAlphamapDirty || cachedAlphamaps == null || visualTerrainDataForPaint == null)
+            return;
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        int x0 = alphaDirtyMinX;
+        int y0 = alphaDirtyMinY;
+        int w = alphaDirtyMaxX - alphaDirtyMinX + 1;
+        int h = alphaDirtyMaxY - alphaDirtyMinY + 1;
+
+        var patch = new float[h, w, alphamapLayerCount];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                for (int l = 0; l < alphamapLayerCount; l++)
+                    patch[y, x, l] = cachedAlphamaps[y0 + y, x0 + x, l];
+
+        visualTerrainDataForPaint.SetAlphamaps(x0, y0, patch);
+        hasPendingAlphamapDirty = false;
+        sw.Stop();
+
+        diagAlphamapFlushCount++;
+        diagAlphamapDirtyRectCellsTotal += w * h;
+        double ms = sw.Elapsed.TotalMilliseconds;
+        if (ms > diagAlphamapFlushMsMax) diagAlphamapFlushMsMax = ms;
+    }
+
+    /// <summary>実行時に生成した暗い土の TerrainLayer と Texture2D を破棄する。</summary>
+    private void TeardownDugTerrainPaint()
+    {
+        cachedAlphamaps = null;
+        hasPendingAlphamapDirty = false;
+        dugSoilLayerIndex = -1;
+        visualTerrainDataForPaint = null;
+        if (runtimeDugLayer != null)
+        {
+            Destroy(runtimeDugLayer);
+            runtimeDugLayer = null;
+        }
+        if (runtimeDugTexture != null)
+        {
+            Destroy(runtimeDugTexture);
+            runtimeDugTexture = null;
+        }
+    }
+
+    /// <summary>診断用。掘削・堆積テクスチャ変更の状態と SetAlphamaps 統計を 1 行で返す。</summary>
+    public string DiagDugPaintSummary()
+    {
+        return $"dug_paint enabled={paintModifiedTerrain} active={dugSoilLayerIndex >= 0} layer_idx={dugSoilLayerIndex} " +
+               $"flushes={diagAlphamapFlushCount} marks={diagAlphamapCellsMarked} pixels={diagAlphamapPixelsChanged} " +
+               $"rect_cells={diagAlphamapDirtyRectCellsTotal} max_ms={diagAlphamapFlushMsMax.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)}";
+    }
+
     public string DiagProbeUnitResponse(Vector3 p, float v)
     {
         var terrainData = GetComponent<Terrain>().terrainData;
@@ -2087,12 +2448,23 @@ public class SoilParticleSettings : MonoBehaviour
         // 丸めで体積が数 % ずれて見える。換算そのものを確かめるため、浮動小数（RFloat）の GPU 側も同じ範囲で測る。
         double gpu0 = ReadGpuRegionSum(cx - 3, cy - 3, 7, 7);
         // CopyActiveRenderTextureToHeightmap（SyncControl.None）だけでは CPU 側の高さが更新されないので、SyncHeightmap で反映してから読む
-        ModifyTerrain(p, -v);
-        double gpu1 = ReadGpuRegionSum(cx - 3, cy - 3, 7, 7);
-        terrainData.SyncHeightmap();
-        float[,] h1 = terrainData.GetHeights(cx - 3, cy - 3, 7, 7);
-        ModifyTerrain(p, v);
-        terrainData.SyncHeightmap();
+        bool prevSuppress = suppressTerrainPaint;
+        suppressTerrainPaint = true;
+        double gpu1;
+        float[,] h1;
+        try
+        {
+            ModifyTerrain(p, -v);
+            gpu1 = ReadGpuRegionSum(cx - 3, cy - 3, 7, 7);
+            terrainData.SyncHeightmap();
+            h1 = terrainData.GetHeights(cx - 3, cy - 3, 7, 7);
+            ModifyTerrain(p, v);
+            terrainData.SyncHeightmap();
+        }
+        finally
+        {
+            suppressTerrainPaint = prevSuppress;
+        }
         float[,] h2 = terrainData.GetHeights(cx - 3, cy - 3, 7, 7);
         double dvDig = 0, dvBack = 0;
         float centerDig = (h1[3, 3] - h0[3, 3]) * sy, centerBack = (h2[3, 3] - h1[3, 3]) * sy;
@@ -2182,6 +2554,7 @@ public class SoilParticleSettings : MonoBehaviour
             Destroy(rock);
         }
         rocks.Clear();
+        FlushDugTerrainAlphamaps();
     }
 
     public void ModifyTerrain(Vector3 point, float diff)
@@ -2221,6 +2594,7 @@ public class SoilParticleSettings : MonoBehaviour
         if (deferReadbackInBatch)
         {
             batchDirtyCells.Add(new Vector2Int(posXInTerrain, posYInTerrain));
+            MarkDugTerrainAlphamap(point);
             RenderTexture.active = prevRT;
             return;
         }
@@ -2237,6 +2611,7 @@ public class SoilParticleSettings : MonoBehaviour
         if (!tiler) {
             terrainData.CopyActiveRenderTextureToHeightmap(rect, rect.min, TerrainHeightmapSyncControl.None);
             MarkTrackTerrainDirty(rect);
+            MarkDugTerrainAlphamap(point);
         } else {
             CopyActiveRenderTextureToHeightmapTiled(rect, point);
         }
@@ -2402,6 +2777,9 @@ public class SoilParticleSettings : MonoBehaviour
 
         // 見た目の地形の SyncHeightmap() 完了後に履帯用地形へ変化範囲を写す（最新高さを読むため）。
         SyncTrackTerrainIfDue(false);
+
+        // このステップの掘削・堆積で貯めた alphamap 変更を 1 回の SetAlphamaps でまとめて反映する。
+        FlushDugTerrainAlphamaps();
 
         // swap
         var temp = heightmapRT0;
