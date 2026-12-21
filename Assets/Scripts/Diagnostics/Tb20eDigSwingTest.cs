@@ -121,6 +121,10 @@ public class Tb20eDigSwingTest : MonoBehaviour
     // 左右の履帯の当たり判定（地形の高さを履帯の下で測るため）。履帯がないシーンでは空。
     Collider[] leftTrack = new Collider[0], rightTrack = new Collider[0];
     ArticulationBody swingBody, bucketBody, boomBody;
+    // ブームスイング（swing_link。操作は未実装で中立保持のみ）の振れ [deg]。待機（settle）の最後の角度を基準に、
+    // 掘削〜旋回の全体と、旋回系の段（swing/hold）での最大の振れを残す。
+    ArticulationBody boomSwingBody;
+    float boomSwingRefDeg = float.NaN, boomSwingMaxDevDeg, boomSwingMaxDevSwingDeg;
     float startTime, groundY, swingStartDeg, chassisYawStartDeg;
     float swingLeverPercent = 100f;
     int cyclesRemaining = 1;
@@ -164,6 +168,8 @@ public class Tb20eDigSwingTest : MonoBehaviour
         probe = new Tb20eBalanceProbe(controller);
         tip = FindDeep(controller.transform, "Tip");
         swingBody = controller.swing.targetArticulationBody;
+        var boomSwingTf = FindDeep(controller.transform, "swing_link");
+        boomSwingBody = boomSwingTf != null ? boomSwingTf.GetComponent<ArticulationBody>() : null;
         bucketBody = controller.bucket.targetArticulationBody;
         boomBody = controller.boom.targetArticulationBody;
         terrain = Terrain.activeTerrain;
@@ -245,7 +251,7 @@ public class Tb20eDigSwingTest : MonoBehaviour
                                 "swing_deg,swing_vel_degps,chassis_yaw_deg,chassis_yaw_rate_degps,tip_below_ground_m,reach_m," +
                                 "boom_deg,arm_deg,bucket_deg,payload_rocks,payload_mass_kg,total_rocks,com_fwd_m,com_lat_m," +
                                 "terrain_left_front_m,terrain_left_rear_m,terrain_right_front_m,terrain_right_rear_m," +
-                                "swing_drive_force_Nm,swing_holding,swing_block,soil_sync,soil_rocks,soil_modify,soil_psync,settled_s,mach_lin,mach_ang\n");
+                                "swing_drive_force_Nm,swing_holding,swing_block,soil_sync,soil_rocks,soil_modify,soil_psync,settled_s,mach_lin,mach_ang,boom_swing_deg\n");
         Debug.Log($"Tb20eDigSwingTest[{label}]: start\n{DriveReport()}");
     }
 
@@ -304,6 +310,18 @@ public class Tb20eDigSwingTest : MonoBehaviour
             else { maxRollDevHold = Mathf.Max(maxRollDevHold, rollDev); maxPitchDevHold = Mathf.Max(maxPitchDevHold, pitchDev); holdRoll.Add((t, roll)); }
         }
         prevSwingVel = swingVel;
+        float boomSwingDeg = BoomSwingDeg();
+        if (!float.IsNaN(boomSwingDeg))
+        {
+            if (phase == "settle") boomSwingRefDeg = boomSwingDeg;
+            else
+            {
+                if (float.IsNaN(boomSwingRefDeg)) boomSwingRefDeg = boomSwingDeg;
+                float dev = Mathf.Abs(boomSwingDeg - boomSwingRefDeg);
+                boomSwingMaxDevDeg = Mathf.Max(boomSwingMaxDevDeg, dev);
+                if (phase == "swing" || phase == "hold") boomSwingMaxDevSwingDeg = Mathf.Max(boomSwingMaxDevSwingDeg, dev);
+            }
+        }
 
         // 3. 1 行書く
         Vector3 com = chassis.transform.InverseTransformPoint(probe.MachineCenterOfMass());
@@ -317,7 +335,7 @@ public class Tb20eDigSwingTest : MonoBehaviour
             F(swingBody.driveForce[0]), controller.swing.isHolding ? "1" : "0", controller.swing.blockEngaged ? "1" : "0",
             SoilSynced() ? "1" : "0", SoilRockCount().ToString(CultureInfo.InvariantCulture),
             SoilWriteDelta(true).ToString(CultureInfo.InvariantCulture), SoilWriteDelta(false).ToString(CultureInfo.InvariantCulture),
-            F(soilSettings != null ? soilSettings.DiagMachineSettledSeconds : -1f), F(soilSettings != null ? soilSettings.diagMachineMaxLinear : -1f), F(soilSettings != null ? soilSettings.diagMachineMaxAngular : -1f)));
+            F(soilSettings != null ? soilSettings.DiagMachineSettledSeconds : -1f), F(soilSettings != null ? soilSettings.diagMachineMaxLinear : -1f), F(soilSettings != null ? soilSettings.diagMachineMaxAngular : -1f), F(boomSwingDeg)));
         csv.AppendLine();
     }
 
@@ -615,6 +633,9 @@ public class Tb20eDigSwingTest : MonoBehaviour
         summary.AppendLine($"roll_at_swing_start_deg={F(rollAtSwingStart)} roll_max_dev_swing_deg={F(maxRollDevSwing)} " +
                            $"roll_max_dev_hold_deg={F(maxRollDevHold)} roll_final_deg={F(finalRoll)} roll_settle_s={F(settle)} " +
                            $"pitch_max_dev_swing_deg={F(maxPitchDevSwing)} pitch_max_dev_hold_deg={F(maxPitchDevHold)}");
+        if (boomSwingBody != null)
+            summary.AppendLine($"boom_swing stiffness={F(boomSwingBody.xDrive.stiffness)} damping={F(boomSwingBody.xDrive.damping)} " +
+                               $"ref_deg={F(boomSwingRefDeg)} max_dev_deg={F(boomSwingMaxDevDeg)} max_dev_swing_hold_deg={F(boomSwingMaxDevSwingDeg)} final_deg={F(BoomSwingDeg())}");
         File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.summary.txt"), summary.ToString());
         File.WriteAllText(Path.Combine(BridgeDir, "push_test_done"), label);
         Debug.Log("Tb20eDigSwingTest:\n" + summary);
@@ -630,6 +651,11 @@ public class Tb20eDigSwingTest : MonoBehaviour
         if (Application.isBatchMode) UnityEditor.EditorApplication.Exit(0);
 #endif
     }
+
+    /// <summary>ブームスイング関節の角度 [deg]。関節が無効（リンク未生成）の時は NaN。</summary>
+    float BoomSwingDeg() =>
+        boomSwingBody != null && boomSwingBody.enabled && boomSwingBody.jointPosition.dofCount > 0
+            ? boomSwingBody.jointPosition[0] * Mathf.Rad2Deg : float.NaN;
 
     static Transform FindDeep(Transform root, string name)
     {

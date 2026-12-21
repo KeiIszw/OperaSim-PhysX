@@ -20,7 +20,8 @@
 //   "_wheels" を併せて付けると、Play 開始時に履帯の当たり判定を外して車輪（WheelCollider）に戻し、
 //               車体の重心も自動計算に戻す（Tb20eCrawlerSetup を当てる前と同じ接地で比べるため）。
 // 出力: <一時フォルダ>/tb20e_unity_bridge/motion_test_<ラベル>.csv（物理更新ごと）と
-//       motion_test_<ラベル>.summary.txt。終了時に push_test_done を書き、バッチモードならエディタを終了する。
+//       motion_test_<ラベル>.summary.txt。どの試験でも、ブームスイング関節（swing_link。操作は未実装で
+//       中立保持のみ）の角度を記録し、待機終了後の最大の振れ・振れ幅・最後 1 s の振れ幅を要約に書く。終了時に push_test_done を書き、バッチモードならエディタを終了する。
 // 注意: ROS の通信は使わない（つながらない旨のエラーはログに出るが無視してよい）。
 using System.Collections.Generic;
 using System.Globalization;
@@ -77,6 +78,11 @@ public class Tb20eMotionTest : MonoBehaviour
     float idleMaxDriftM, idleMaxTiltDeg, idleMaxYawDeg, bladeMinDeg = float.MaxValue, bladeMaxDeg = float.MinValue, bladeFinalDeg;
     // 旋回試験の状態: 開始時の旋回角・車体ヨー [deg]、レバーを戻した時刻と角度、戻した後の最大の行き過ぎ
     float swingStartDeg, chassisYawStartDeg, swingReleaseTime = -1, swingAtRelease, swingMaxAfterRelease;
+    // ブームスイング（swing_link）の保持の確かめ用: 待機終了時の角度を基準にした最大の振れ・最小最大と、
+    // 最後 1 s の最小最大（揺れが収まらずに残っているかを見る）[deg]
+    ArticulationBody boomSwingBody;
+    float boomSwingRefDeg = float.NaN, boomSwingMaxDevDeg, boomSwingMinDeg = float.MaxValue, boomSwingMaxDeg = float.MinValue;
+    readonly Queue<(float t, float deg)> boomSwingRecent = new Queue<(float, float)>();
     StringBuilder csv;
     // 要約用: 待機終了時の値と、動作中の最大・最小
     bool settleCaptured;
@@ -129,6 +135,8 @@ public class Tb20eMotionTest : MonoBehaviour
         idleTest = label.Contains("_idle");
         var bladeTf = FindDeep(controller.transform, "blade_link");
         bladeBody = bladeTf != null ? bladeTf.GetComponent<ArticulationBody>() : null;
+        var boomSwingTf = FindDeep(controller.transform, "swing_link");
+        boomSwingBody = boomSwingTf != null ? boomSwingTf.GetComponent<ArticulationBody>() : null;
         chassisStartPos = chassis.position;
         swingStartDeg = controller.swing.targetArticulationBody.jointPosition[0] * Mathf.Rad2Deg;
         chassisYawStartDeg = chassis.rotation.eulerAngles.y;
@@ -141,7 +149,7 @@ public class Tb20eMotionTest : MonoBehaviour
         startTime = Time.time;
         csv = new StringBuilder("t,phase,arm_lever,boom_lever,cmd_v,cmd_w,pitch_front_down_deg,tilt_deg,com_fwd_m,com_above_ground_m," +
                                 "boom_deg,arm_deg,reach_m,chassis_dy,front_wheel_dy,rear_wheel_dy,fwd_speed_mps,lateral_speed_mps,yaw_rate_ccw_degps,odom_v,odom_w," +
-                                "swing_from_start_deg,chassis_yaw_from_start_deg");
+                                "swing_from_start_deg,chassis_yaw_from_start_deg,boom_swing_deg");
         foreach (var w in probe.WheelStates()) csv.Append(",comp_" + w.name);
         csv.AppendLine();
         Debug.Log($"Tb20eMotionTest[{label}]: start, machine mass={probe.MachineMass()}");
@@ -211,13 +219,15 @@ public class Tb20eMotionTest : MonoBehaviour
                 bladeMaxDeg = Mathf.Max(bladeMaxDeg, bladeFinalDeg);
             }
         }
+        float boomSwingDeg = BoomSwingDeg();
+        TrackBoomSwing(t, phase, boomSwingDeg);
         var arm = controller.arm.targetArticulationBody;
         var boom = controller.boom.targetArticulationBody;
         csv.Append(string.Join(",", F(t), phase, F(armLever), F(boomLever), F(cmdV), F(cmdW), F(pitch), F(probe.TiltFromStartDeg()), F(com),
             F(probe.MachineCenterOfMass().y - groundY), F(boom.jointPosition[0] * Mathf.Rad2Deg), F(arm.jointPosition[0] * Mathf.Rad2Deg),
             F(HorizontalReach()), F(chassis.position.y - chassisStartY), F(frontWheel.position.y - frontWheelStartY),
             F(rearWheel.position.y - rearWheelStartY), F(fwdSpeed), F(lateralSpeed), F(yawRate), F((float)odomV), F((float)odomW),
-            F(SwingFromStartDeg()), F(Mathf.DeltaAngle(chassisYawStartDeg, chassis.rotation.eulerAngles.y))));
+            F(SwingFromStartDeg()), F(Mathf.DeltaAngle(chassisYawStartDeg, chassis.rotation.eulerAngles.y)), F(boomSwingDeg)));
         foreach (var w in probe.WheelStates()) csv.Append("," + F(w.compression));
         csv.AppendLine();
     }
@@ -237,6 +247,27 @@ public class Tb20eMotionTest : MonoBehaviour
         if (t < armStart + 2 * ArmStrokeSeconds) { phase = "arm_retract"; armLever = -ArmExtendLever; return false; }
         if (t < armStart + 2 * ArmStrokeSeconds + HoldSeconds) { phase = "hold"; return false; }
         phase = "done"; return true;
+    }
+
+    /// <summary>ブームスイング関節の角度 [deg]。関節が無効（リンク未生成）の時は NaN。</summary>
+    float BoomSwingDeg() =>
+        boomSwingBody != null && boomSwingBody.enabled && boomSwingBody.jointPosition.dofCount > 0
+            ? boomSwingBody.jointPosition[0] * Mathf.Rad2Deg : float.NaN;
+
+    /// <summary>
+    /// 待機（settle）の最後の角度を基準に、その後の最大の振れと最小最大を更新し、最後 1 s の角度を残す。
+    /// 置いた直後の沈み込みで振れた分は保持の良し悪しと別なので、待機中は数えない。
+    /// </summary>
+    void TrackBoomSwing(float t, string phase, float deg)
+    {
+        if (float.IsNaN(deg)) return;
+        if (phase == "settle") { boomSwingRefDeg = deg; return; }
+        if (float.IsNaN(boomSwingRefDeg)) boomSwingRefDeg = deg;
+        boomSwingMaxDevDeg = Mathf.Max(boomSwingMaxDevDeg, Mathf.Abs(deg - boomSwingRefDeg));
+        boomSwingMinDeg = Mathf.Min(boomSwingMinDeg, deg);
+        boomSwingMaxDeg = Mathf.Max(boomSwingMaxDeg, deg);
+        boomSwingRecent.Enqueue((t, deg));
+        while (boomSwingRecent.Count > 0 && boomSwingRecent.Peek().t < t - 1.0f) boomSwingRecent.Dequeue();
     }
 
     /// <summary>開始時からの旋回角の変化の大きさ [deg]（回した向きを正）。</summary>
@@ -338,6 +369,15 @@ public class Tb20eMotionTest : MonoBehaviour
                                $"swing_final_deg={F(finalSwing)} overshoot_max_deg={F(swingMaxAfterRelease - swingAtRelease)} " +
                                $"overshoot_final_deg={F(finalSwing - swingAtRelease)} release_time_s={F(swingReleaseTime)} " +
                                $"chassis_yaw_change_deg={F(Mathf.DeltaAngle(chassisYawStartDeg, chassis.rotation.eulerAngles.y))}");
+        }
+        if (boomSwingBody != null)
+        {
+            float lastMin = float.MaxValue, lastMax = float.MinValue;
+            foreach (var s in boomSwingRecent) { lastMin = Mathf.Min(lastMin, s.deg); lastMax = Mathf.Max(lastMax, s.deg); }
+            var d = boomSwingBody.xDrive;
+            summary.AppendLine($"boom_swing enabled={boomSwingBody.enabled} stiffness={F(d.stiffness)} damping={F(d.damping)} forceLimit={F(d.forceLimit)} " +
+                               $"ref_deg={F(boomSwingRefDeg)} max_dev_deg={F(boomSwingMaxDevDeg)} range_deg={F(boomSwingMaxDeg - boomSwingMinDeg)} " +
+                               $"last1s_range_deg={F(boomSwingRecent.Count > 0 ? lastMax - lastMin : float.NaN)} final_deg={F(BoomSwingDeg())}");
         }
         if (idleTest)
         {
