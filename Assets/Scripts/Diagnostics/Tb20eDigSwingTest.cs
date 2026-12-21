@@ -22,6 +22,7 @@
 //   "_swc<値>"      旋回軸の velocityResistance（速度駆動の係数＝xDrive.damping）をこの値にする。例: "_swc50000"。
 //   "_swf<N·m>"     旋回軸の xDrive.forceLimit（駆動・中立保持・逆流防止の力の上限）をこの値にする。例: "_swf2600"。
 //   "_lever<%>"     旋回レバーの量 [%]。既定 100。
+//   "_legacy"       刃先からの掘削（SoilParticleSettings.requireEdgeEntry）を切り、従来の掘削（バケットのどこが触れても掘る）で比べる。
 //   "_boomup<秒>"   掘削後にブームを上げる時間 [s]。既定 2.5。0 にするとバケットを土に入れたまま旋回する
 //                   （掘ってすぐ旋回した時、刃先が地面に掛かったまま横へ引きずる状況）。
 //   "_curl<秒>"     アームを引きながらバケットを巻き込む時間 [s]。既定 3。"_curl0_boomup0" で、刃先を土に
@@ -212,6 +213,9 @@ public class Tb20eDigSwingTest : MonoBehaviour
         foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.diagRecordContacts = true;
         if (TryLabelNumber("_cycles", out v)) cyclesRemaining = Mathf.Max(1, Mathf.RoundToInt(v));
         if (label.Contains("_bucketrev")) bucketCurlLever = -BucketCurlLever;
+        // "_legacy": 刃先からの掘削（requireEdgeEntry）を切り、バケットのどこが触れても掘る従来の掘削で比べる。
+        if (label.Contains("_legacy"))
+            foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.requireEdgeEntry = false;
         if (TryLabelNumber("_var", out v)) settleSeconds = SettleSeconds + v * VariationStepSeconds;
         if (TryLabelNumber("_coff", out v))
         {
@@ -628,6 +632,9 @@ public class Tb20eDigSwingTest : MonoBehaviour
             summary.AppendLine($"soil hardness={soilSettings.hardnessPreset} threshold_N={F(soilSettings.EffectiveDigThresholdN)} rate_m3_per_Ns={soilSettings.EffectiveDigVolumeRate.ToString("G4", CultureInfo.InvariantCulture)} " +
                                $"dig_events={soilSettings.diagDigEvents} rocks_spawned={soilSettings.diagRocksSpawned} removed_m3={F(soilSettings.diagRemovedVolume)} " +
                                $"contact_calls={soilSettings.diagContactCalls} max_contact_force_N={F(soilSettings.diagMaxContactForceN)} below_threshold_calls={soilSettings.diagBelowThresholdCalls}");
+        if (soilSettings != null)
+            summary.AppendLine($"edge require={soilSettings.requireEdgeEntry} pressure_kpa={F(soilSettings.edgePenetrationPressureKPa)} max_kpa={F(soilSettings.diagMaxEdgePressureKPa)} " +
+                               $"accepted={soilSettings.diagEdgeAccepted} rej_not_edge={soilSettings.diagEdgeRejectNotEdge} rej_angle={soilSettings.diagEdgeRejectAngle} rej_pressure={soilSettings.diagEdgeRejectPressure}");
         if (soilRest)
             summary.AppendLine($"rest_press_boom_drive_max_Nm={F(maxBoomDriveRest)} rest_press_boom_drive_last_Nm={F(lastBoomDriveRest)} rest_press_tilt_max_deg={F(maxTiltRest)} rest_press_pitch_max_deg={F(maxPitchRest)}");
         summary.AppendLine($"roll_at_swing_start_deg={F(rollAtSwingStart)} roll_max_dev_swing_deg={F(maxRollDevSwing)} " +

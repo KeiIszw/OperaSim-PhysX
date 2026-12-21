@@ -15,6 +15,7 @@
 //       めり込みの押し戻しで機体が跳ねる（2026-12-14 に確認）ので、その姿勢では "_nobox" と組み合わせる。
 //       "_armonly"・"_drive"・"_swing"・"_passive" を含む → この試験ではなく Tb20eMotionTest（アームだけ・走行・
 //       旋回の試験、記録だけ）を作る。"_digswing" を含む → Tb20eDigSwingTest（掘削してから旋回）を作る。
+//       "_edgedig" を含む → Tb20eEdgeDigTest（背面・刃先を押し付けて掘れ方を比べる）を作る。
 // 出力: <一時フォルダ>/tb20e_unity_bridge/push_test_<ラベル>.csv（物理更新ごと）と
 //       push_test_<ラベル>.summary.txt。終了時に push_test_done を書き、バッチモードならエディタを終了する。
 // 注意: ROS からのレバー指令の代わりに、Tb20eLeverController の内部フィールドへ直接レバー量を入れる。
@@ -71,6 +72,12 @@ public class Tb20ePushTest : MonoBehaviour
         var requestedLabel = File.ReadAllText(RequestPath).Trim();
         File.Delete(RequestPath);
         if (string.IsNullOrEmpty(requestedLabel)) requestedLabel = "run";
+        // 刃先から入らないと掘れないことの試験（Tb20eEdgeDigTest）も同じ起動役から流す。
+        if (requestedLabel.Contains("_edgedig"))
+        {
+            new GameObject("Tb20eEdgeDigTest").AddComponent<Tb20eEdgeDigTest>().label = requestedLabel;
+            return;
+        }
         // 掘削後の旋回の試験（Tb20eDigSwingTest）も同じ起動役から流す。"_swing" を含むので先に振り分ける。
         if (requestedLabel.Contains("_digswing"))
         {
