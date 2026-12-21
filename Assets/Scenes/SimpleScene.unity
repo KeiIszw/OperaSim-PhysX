@@ -8044,6 +8044,11 @@ MonoBehaviour:
   digThresholdN: 0
   contactForceFilterSeconds: 0.1
   digVolumeRate: 0
+  requireEdgeEntry: 1
+  edgeColliderName: Tip
+  edgePenetrationPressureKPa: 200
+  edgeMaxAttackAngleDeg: 60
+  edgeMinSpeed: 0.02
   m_AngleOfRepose: {x: 30, y: 45}
   m_ReposeJitter: 0
   excludeDepositUnderBodies: 1

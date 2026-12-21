@@ -135,6 +135,31 @@ public class SoilParticleSettings : MonoBehaviour
     [Tooltip("掘れる速さの係数 [m³/(N·s)]。閾値を超えた力 1 N あたり毎秒削る体積。0 以下は掘る時に毎回粒 1 個分を削る（従来どおり）")]
     public float digVolumeRate = 0.0f;
 
+    // ---- 刃先からの掘削（2026-12-21 追加）----
+    // 従来はバケットの当たり判定（TB20e では底板・背面の凸包）のどこが地形に触れても掘れたため、
+    // バケットの背面を押し付けただけで掘れてしまっていた。実機では刃先が先頭になって土に入り、
+    // 刃先の小さな断面に力が集まって圧力が土の抵抗を超えた時に掘れる。requireEdgeEntry を true にすると、
+    // 刃先の当たり判定（edgeColliderName）が地形に触れていて、刃先が先頭になる向きで、
+    // 刃先の圧力（ならした接触力 ÷ 刃先の断面積）が edgePenetrationPressureKPa を超えた時だけ掘る。
+    // 既定（false）は従来の動作と完全に同じ（ほかの機械のバケットを変えないため）。
+    [Header("刃先からの掘削（false は従来どおりバケットのどこが触れても掘る）")]
+    [Tooltip("true の時、刃先の当たり判定が地形に触れ、刃先が先頭になる向きで、刃先の圧力が閾値を超えた時だけ掘る")]
+    public bool requireEdgeEntry = false;
+
+    [Tooltip("刃先として扱う BoxCollider の GameObject 名（バケットの ArticulationBody 配下）。" +
+             "箱の X を刃の幅、Z を刃の厚さ、−Y を刃先の向き（底板に沿って刃先へ向かう向き）とみなす")]
+    public string edgeColliderName = "Tip";
+
+    [Tooltip("刃先が土に入るのに必要な圧力 [kPa]。刃先の接触力（contactForceFilterSeconds でならした値）÷ 刃先の断面積（幅 × 厚さ）と比べる")]
+    public float edgePenetrationPressureKPa = 200.0f;
+
+    [Tooltip("刃先の向きと、土に入っていく向きのなす角の上限 [deg]。動いている時は刃先の動く向き、" +
+             "止まって押し付けている時は地表の法線の逆向き（押し込む向き）と比べる")]
+    public float edgeMaxAttackAngleDeg = 60.0f;
+
+    [Tooltip("刃先が動いているとみなす最小の速さ [m/s]。これより遅い時は押し付けとして、地表の法線で向きを判定する")]
+    public float edgeMinSpeed = 0.02f;
+
     [SerializeField]
     [Tooltip("地面の自然崩壊をシミュレートする際に用いる安息角の大きさ(x,y比)")]
     public Vector2 m_AngleOfRepose = new Vector2(30.0f, 45.0f);
@@ -324,6 +349,9 @@ public class SoilParticleSettings : MonoBehaviour
     public void RegisterBucket(GameObject bucket)
     {
         buckets.Add(bucket);
+        // 刃先からの掘削なのに刃先の当たり判定がないバケットは、どこが触れても掘れない。設定漏れに気づけるよう 1 回だけ知らせる。
+        if (requireEdgeEntry && !System.Array.Exists(bucket.GetComponentsInChildren<Collider>(true), c => c.name == edgeColliderName))
+            Debug.LogWarning($"[SoilParticleSettings] requireEdgeEntry が有効ですが、バケット {bucket.name} の配下に刃先の当たり判定 '{edgeColliderName}' がありません。このバケットでは掘れません。");
     }
 
     public void UnregisterBucket(GameObject bucket)
@@ -473,6 +501,17 @@ public class SoilParticleSettings : MonoBehaviour
     // 地形の当たり判定が更新されて接触が揺れるので、ある程度たまってからまとめて削る。
     private const float MinDigChunkRatio = 0.125f;
 
+    // 刃先の接触力のならし（requireEdgeEntry の時だけ使う）。バケット全体の接触力（contactForceSum）とは別に、
+    // 刃先の当たり判定と地形の接触だけを同じ時定数でならす。
+    private double edgeForceStamp = double.NegativeInfinity;
+    private float edgeForceSum = 0.0f;
+    private float filteredEdgeForce = 0.0f;
+    private double edgeFilterTime = double.NegativeInfinity;
+
+    // 刃先の判定の内訳（診断用）。掘れなかった理由ごとに、接触の通知（物理更新ごと・Collider ごと）の回数を数える。
+    [System.NonSerialized] public int diagEdgeRejectNotEdge, diagEdgeRejectAngle, diagEdgeRejectPressure, diagEdgeAccepted;
+    [System.NonSerialized] public float diagMaxEdgePressureKPa;
+
     // 診断用（試験・Editor 実行が読む）。diagRecordContacts が true の時だけ、接触ごとの記録を溜めて Play 終了時に書く。
     [System.NonSerialized] public bool diagRecordContacts;
     [System.NonSerialized] public int diagDigEvents, diagRocksSpawned, diagContactCalls, diagBelowThresholdCalls;
@@ -540,6 +579,93 @@ public class SoilParticleSettings : MonoBehaviour
         return filteredForce * Mathf.Exp(-(float)(now - filterTime) / contactForceFilterSeconds);
     }
 
+    /// <summary>
+    /// 刃先からの掘削の判定。この接触（Collider の組）が刃先の当たり判定と地形のもので、刃先が先頭になる向きで、
+    /// ならした刃先の圧力が閾値を超えていれば true と、その接触点の番号を返す。
+    /// 刃先の接触でない時も含め、呼ばれるたびに刃先の力のならしを進める（刃先が離れている間は力 0 として減衰させる）。
+    /// </summary>
+    private bool EdgeAllowsDig(Collision other, double now, out int contactIndex)
+    {
+        contactIndex = -1;
+        for (int i = 0; i < other.contactCount; i++)
+        {
+            var c = other.GetContact(i).thisCollider;
+            if (c != null && c.name == edgeColliderName) { contactIndex = i; break; }
+        }
+        float tau = contactForceFilterSeconds;
+        if (now != edgeForceStamp)
+        {
+            // 前の物理更新の刃先の力が確定したので、ならした値へ入れる（AccumulateContactForce と同じ一次遅れ）。
+            if (edgeForceStamp > double.NegativeInfinity)
+            {
+                if (tau > 0f)
+                {
+                    float decay = Mathf.Exp(-(float)(edgeForceStamp - edgeFilterTime) / tau);
+                    filteredEdgeForce = filteredEdgeForce * decay + (1f - Mathf.Exp(-Time.fixedDeltaTime / tau)) * edgeForceSum;
+                }
+                else
+                {
+                    filteredEdgeForce = edgeForceSum;
+                }
+                edgeFilterTime = edgeForceStamp;
+            }
+            edgeForceStamp = now;
+            edgeForceSum = 0f;
+        }
+        if (contactIndex < 0)
+        {
+            diagEdgeRejectNotEdge++;
+            return false;
+        }
+        edgeForceSum += other.impulse.magnitude / Time.fixedDeltaTime;
+
+        var contact = other.GetContact(contactIndex);
+        var edge = contact.thisCollider;
+        Vector3 cutDir = -edge.transform.up;
+
+        // 向き: 動いている時は刃先が動く向きの先頭にあるか、止まって押し付けている時は刃先が地表へ向いているか。
+        // 地形は掘られるまで変形しないので、刃先を押し付けても速さはほぼ 0 になる。そのため止まっている時は
+        // 地表の法線（地形から外へ向く）の逆向きと比べる。背面から押した時や、刃先を後ろへ引きずった時は掘らない。
+        float cosLimit = Mathf.Cos(Mathf.Clamp(edgeMaxAttackAngleDeg, 0f, 180f) * Mathf.Deg2Rad);
+        var body = edge.attachedArticulationBody;
+        Vector3 v = body != null ? body.GetPointVelocity(contact.point) : Vector3.zero;
+        float attackCos = v.magnitude >= edgeMinSpeed
+            ? Vector3.Dot(cutDir, v.normalized)
+            : Vector3.Dot(cutDir, -contact.normal);
+        if (attackCos < cosLimit)
+        {
+            diagEdgeRejectAngle++;
+            return false;
+        }
+
+        // 圧力: ならした刃先の力（最後に確定した物理更新から今までは力 0 として減衰させる。FilteredForceNow と同じ扱い）を、
+        // 刃先の断面積（BoxCollider の X × Z、拡大率込み）で割る。
+        float edgeForce = tau > 0f ? filteredEdgeForce * Mathf.Exp(-(float)(now - edgeFilterTime) / tau) : edgeForceSum;
+        float pressureKPa = edgeForce / EdgeAreaM2(edge) / 1000f;
+        diagMaxEdgePressureKPa = Mathf.Max(diagMaxEdgePressureKPa, pressureKPa);
+        if (pressureKPa <= edgePenetrationPressureKPa)
+        {
+            diagEdgeRejectPressure++;
+            return false;
+        }
+        diagEdgeAccepted++;
+        return true;
+    }
+
+    /// <summary>刃先の断面積 [m²]。BoxCollider の X（刃の幅）× Z（刃の厚さ）。BoxCollider でない時は境界箱の幅 × 最小辺で近似する。</summary>
+    private static float EdgeAreaM2(Collider edge)
+    {
+        if (edge is BoxCollider box)
+        {
+            Vector3 s = Vector3.Scale(box.size, edge.transform.lossyScale);
+            return Mathf.Max(Mathf.Abs(s.x * s.z), 1e-6f);
+        }
+        Vector3 e = edge.bounds.size;
+        float min = Mathf.Min(e.x, Mathf.Min(e.y, e.z));
+        float max = Mathf.Max(e.x, Mathf.Max(e.y, e.z));
+        return Mathf.Max(min * max, 1e-6f);
+    }
+
     public void OnBucketCollision(Collision other, Vector3 bucketPosition)
     {
         if (!enable)
@@ -559,11 +685,16 @@ public class SoilParticleSettings : MonoBehaviour
         if (diagRecordContacts || HardnessActive)
             AccumulateContactForce(other, now, out forceThis);
 
+        // 刃先からの掘削: 刃先の当たり判定の接触で、向きと圧力の条件を満たす時だけ先へ進み、その接触点で掘る。
+        int contactIndex = 0;
+        if (requireEdgeEntry && !EdgeAllowsDig(other, now, out contactIndex))
+            return;
+
         if (now - last_created_time > 0.01)
         {
             if (other.contactCount == 0)
                 return;
-            var contact = other.GetContact(0);
+            var contact = other.GetContact(contactIndex);
             var terrainPoint = contact.point;
 
             // 力に応じた掘削（硬い土）。閾値以下の接触では何も削らず、粒も出さない。
