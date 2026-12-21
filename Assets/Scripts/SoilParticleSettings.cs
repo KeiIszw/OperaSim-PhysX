@@ -23,6 +23,19 @@ public class RockObjectDetector : MonoBehaviour
     public Vector3 pos_last_terrain_collision { get; private set; } = Vector3.zero;  // 最後にTerrainと衝突した位置
     public double last_terrain_collision_time { get; private set; } = double.NegativeInfinity;  // 最後にTerrainと衝突した時刻
 
+    // 接地後の水平移動を測る診断用の状態（物理の挙動は変えない）。
+    public bool hasTouchedTerrain { get; private set; } = false;
+    public Vector3 firstTerrainContactPos { get; private set; } = Vector3.zero;
+    public double firstTerrainContactTime { get; private set; } = double.NaN;
+    public float horizPathAfterTerrain { get; private set; } = 0.0f;
+    public bool hasStoppedAfterTerrain { get; private set; } = false;
+    public Vector3 stopAfterTerrainPos { get; private set; } = Vector3.zero;
+    public double stopAfterTerrainTime { get; private set; } = double.NaN;
+    public string rollTag = "";
+    private Vector3 prevFixedPos = Vector3.zero;
+    // 接地後に止まったとみなす速さ [m/s]。回収閾値（√0.2 ≒ 0.447 m/s）より十分低い値で、
+    // 転がり・すべりがほぼ収まった時点を測るための目安。
+    private const float RollStopSpeedThreshold = 0.05f;
 
     private void Start()
     {
@@ -30,30 +43,60 @@ public class RockObjectDetector : MonoBehaviour
 
         pos_last_terrain_collision = transform.position;
         last_terrain_collision_time = timecreated;
+        prevFixedPos = transform.position;
+    }
+
+    /// <summary>Terrain との接触位置・時刻を記録し、初回接触なら転がり計測の起点にする。</summary>
+    private void RecordTerrainContact()
+    {
+        var now = Time.timeAsDouble;
+        var pos = transform.position;
+        if (!hasTouchedTerrain)
+        {
+            hasTouchedTerrain = true;
+            firstTerrainContactPos = pos;
+            firstTerrainContactTime = now;
+            prevFixedPos = pos;
+        }
+        pos_last_terrain_collision = pos;
+        last_terrain_collision_time = now;
     }
 
     private void OnCollisionEnter(Collision collision)
     {
         if (collision.gameObject.name == terrainObjectName)
-        {
-            pos_last_terrain_collision = transform.position;
-            last_terrain_collision_time = Time.timeAsDouble;
-        }
+            RecordTerrainContact();
     }
 
     private void OnCollisionStay(Collision collision)
     {
         if (collision.gameObject.name == terrainObjectName)
-        {
-            pos_last_terrain_collision = transform.position;
-            last_terrain_collision_time = Time.timeAsDouble;
-        }
+            RecordTerrainContact();
     }
 
     private void FixedUpdate()
     {
         if (manager == null)
             return;
+
+        if (hasTouchedTerrain)
+        {
+            var cur = transform.position;
+            float dx = cur.x - prevFixedPos.x;
+            float dz = cur.z - prevFixedPos.z;
+            horizPathAfterTerrain += Mathf.Sqrt(dx * dx + dz * dz);
+            prevFixedPos = cur;
+            if (!hasStoppedAfterTerrain)
+            {
+                var rb = GetComponent<Rigidbody>();
+                if (rb != null && rb.velocity.sqrMagnitude < RollStopSpeedThreshold * RollStopSpeedThreshold)
+                {
+                    hasStoppedAfterTerrain = true;
+                    stopAfterTerrainPos = cur;
+                    stopAfterTerrainTime = Time.timeAsDouble;
+                }
+            }
+        }
 
         // 地形の下へすり抜けた粒（盛り上げ更新や掘削穴ですり抜けた場合）は、落下し続ける前に即座に回収へ渡す。
         if (manager.IsRockUnderground(transform.position, pos_last_terrain_collision))
@@ -285,6 +328,22 @@ public class SoilParticleSettings : MonoBehaviour
     [System.NonSerialized] public double diagWaitQueuedSeconds;
     // maxActiveParticles を超えて、古い粒を押し出して戻した回数
     [System.NonSerialized] public int diagEvictCount;
+    // 粒が最初に Terrain に触れてから止まる／回収されるまでの水平移動距離と時間の診断（試験が要約・CSV へ書く）。
+    [System.NonSerialized] public bool diagRecordRoll;
+    [System.NonSerialized] public int diagRollTotalRocks;
+    [System.NonSerialized] public int diagRollTouchedRocks;
+    [System.NonSerialized] public int diagRollStoppedRocks;
+    [System.NonSerialized] public double diagRollEndHorizSum;
+    [System.NonSerialized] public float diagRollEndHorizMax;
+    [System.NonSerialized] public double diagRollEndPathSum;
+    [System.NonSerialized] public float diagRollEndPathMax;
+    [System.NonSerialized] public double diagRollEndTimeSum;
+    [System.NonSerialized] public float diagRollEndTimeMax;
+    [System.NonSerialized] public double diagRollStopHorizSum;
+    [System.NonSerialized] public float diagRollStopHorizMax;
+    [System.NonSerialized] public double diagRollStopTimeSum;
+    [System.NonSerialized] public float diagRollStopTimeMax;
+    [System.NonSerialized] public readonly System.Text.StringBuilder diagRollLog = new System.Text.StringBuilder();
     private bool terrainHeightmapDirty = false;
     private float depositGraceRemainingSeconds = 0.0f;
     private int consecutiveMovingSteps = 0;
@@ -483,6 +542,13 @@ public class SoilParticleSettings : MonoBehaviour
         rock.GetComponent<MeshFilter>().sharedMesh = mesh_patterns[UnityEngine.Random.Range(0, mesh_patterns.Count)];
 
         rocks.Add(rock);
+    }
+
+    /// <summary>診断試験用。通常の CreateRock と全く同じ経路で粒を 1 個生成して返す。</summary>
+    public GameObject DiagSpawnRock(Vector3 point)
+    {
+        CreateRock(point);
+        return rocks.Count > 0 ? rocks[rocks.Count - 1] : null;
     }
 
     // 段階ごとの掘れ始める力 [N] と掘れる速さの係数 [m³/(N·s)]。
@@ -1022,6 +1088,7 @@ public class SoilParticleSettings : MonoBehaviour
         if (excludeDepositUnderBodies && IsDepositUnderBody(pos, rock))
         {
             diagDiscardedUnderBodyM3 += particle_volume;
+            RecordRockRoll(rock, caller + "_discard");
             Destroy(rock);
             rocks.Remove(rock);
             return;
@@ -1029,6 +1096,7 @@ public class SoilParticleSettings : MonoBehaviour
         if (deferDepositWhileMachineMoves && !IsMachineSettled())
         {
             pendingDeposits.Add((pos, particle_volume, RockCreatedTime(rock)));
+            RecordRockRoll(rock, caller + "_queue");
             Destroy(rock);
             rocks.Remove(rock);
             return;
@@ -1036,6 +1104,7 @@ public class SoilParticleSettings : MonoBehaviour
         DiagLogModify(caller, pos);
         ModifyTerrain(pos, particle_volume);
         RecordDepositAge(RockCreatedTime(rock));
+        RecordRockRoll(rock, caller);
         depositGraceRemainingSeconds = PostDepositGraceSeconds;
         Destroy(rock);
         rocks.Remove(rock);
@@ -1097,6 +1166,7 @@ public class SoilParticleSettings : MonoBehaviour
                 if (excludeDepositUnderBodies && IsDepositUnderBody(rock.transform.position, rock))
                 {
                     diagDiscardedUnderBodyM3 += particle_volume;
+                    RecordRockRoll(rock, "batch_discard");
                     Destroy(rock);
                     rocks.RemoveAt(i);
                     continue;
@@ -1104,6 +1174,7 @@ public class SoilParticleSettings : MonoBehaviour
                 DiagLogModify("deposit", rock.transform.position);
                 ModifyTerrain(rock.transform.position, particle_volume);
                 RecordDepositAge(RockCreatedTime(rock));
+                RecordRockRoll(rock, "batch_deposit");
                 depositGraceRemainingSeconds = PostDepositGraceSeconds;
                 Destroy(rock);
                 rocks.RemoveAt(i);
@@ -1175,6 +1246,7 @@ public class SoilParticleSettings : MonoBehaviour
         if (excludeDepositUnderBodies && IsDepositUnderBody(rock.transform.position, rock))
         {
             diagDiscardedUnderBodyM3 += particle_volume;
+            RecordRockRoll(rock, "discard");
             Destroy(rock);
             rocks.Remove(rock);
             return;
@@ -1182,6 +1254,7 @@ public class SoilParticleSettings : MonoBehaviour
         DiagLogModify("deposit", rock.transform.position);
         ModifyTerrain(rock.transform.position, particle_volume);
         RecordDepositAge(RockCreatedTime(rock));
+        RecordRockRoll(rock, "deposit");
         depositGraceRemainingSeconds = PostDepositGraceSeconds;
         Destroy(rock);
         rocks.Remove(rock);
@@ -1201,6 +1274,72 @@ public class SoilParticleSettings : MonoBehaviour
         diagDepositCount++;
         diagDepositAgeSum += age;
         diagDepositAgeMax = Mathf.Max(diagDepositAgeMax, age);
+    }
+
+    /// <summary>粒を破棄する直前に、接地後の水平移動距離と時間を診断用に記録する。</summary>
+    private void RecordRockRoll(GameObject rock, string reason)
+    {
+        if (rock == null) return;
+        diagRollTotalRocks++;
+        var det = rock.GetComponent<RockObjectDetector>();
+        if (det == null || !det.hasTouchedTerrain)
+        {
+            if (diagRecordRoll)
+                diagRollLog.AppendLine(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "{0:F3},{1},{2},0,0,0,0,0,0,0,0", Time.time, reason, det != null ? det.rollTag : ""));
+            return;
+        }
+        Vector3 p0 = det.firstTerrainContactPos;
+        Vector3 p1 = rock.transform.position;
+        float endHoriz = Mathf.Sqrt((p1.x - p0.x) * (p1.x - p0.x) + (p1.z - p0.z) * (p1.z - p0.z));
+        float endPath = det.horizPathAfterTerrain;
+        float endTime = (float)(Time.timeAsDouble - det.firstTerrainContactTime);
+        diagRollTouchedRocks++;
+        diagRollEndHorizSum += endHoriz;
+        diagRollEndHorizMax = Mathf.Max(diagRollEndHorizMax, endHoriz);
+        diagRollEndPathSum += endPath;
+        diagRollEndPathMax = Mathf.Max(diagRollEndPathMax, endPath);
+        diagRollEndTimeSum += endTime;
+        diagRollEndTimeMax = Mathf.Max(diagRollEndTimeMax, endTime);
+
+        float stopHoriz = float.NaN;
+        float stopTime = float.NaN;
+        if (det.hasStoppedAfterTerrain)
+        {
+            Vector3 ps = det.stopAfterTerrainPos;
+            stopHoriz = Mathf.Sqrt((ps.x - p0.x) * (ps.x - p0.x) + (ps.z - p0.z) * (ps.z - p0.z));
+            stopTime = (float)(det.stopAfterTerrainTime - det.firstTerrainContactTime);
+            diagRollStoppedRocks++;
+            diagRollStopHorizSum += stopHoriz;
+            diagRollStopHorizMax = Mathf.Max(diagRollStopHorizMax, stopHoriz);
+            diagRollStopTimeSum += stopTime;
+            diagRollStopTimeMax = Mathf.Max(diagRollStopTimeMax, stopTime);
+        }
+        if (diagRecordRoll)
+            diagRollLog.AppendLine(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                "{0:F3},{1},{2},1,{3:F4},{4:F4},{5:F4},{6},{7:F4},{8:F4},{9:F4}",
+                Time.time, reason, det.rollTag, endHoriz, endPath, endTime,
+                det.hasStoppedAfterTerrain ? 1 : 0,
+                det.hasStoppedAfterTerrain ? stopHoriz : endHoriz,
+                det.hasStoppedAfterTerrain ? stopTime : endTime,
+                p1.y - p0.y));
+    }
+
+    /// <summary>接地後の水平移動距離と時間の要約 1 行を返す。</summary>
+    public string DiagRollSummary()
+    {
+        string F(double v) => double.IsNaN(v) ? "nan" : v.ToString("0.#####", System.Globalization.CultureInfo.InvariantCulture);
+        double endHMean = diagRollTouchedRocks > 0 ? diagRollEndHorizSum / diagRollTouchedRocks : double.NaN;
+        double endPMean = diagRollTouchedRocks > 0 ? diagRollEndPathSum / diagRollTouchedRocks : double.NaN;
+        double endTMean = diagRollTouchedRocks > 0 ? diagRollEndTimeSum / diagRollTouchedRocks : double.NaN;
+        double stopHMean = diagRollStoppedRocks > 0 ? diagRollStopHorizSum / diagRollStoppedRocks : double.NaN;
+        double stopTMean = diagRollStoppedRocks > 0 ? diagRollStopTimeSum / diagRollStoppedRocks : double.NaN;
+        return $"roll_travel total={diagRollTotalRocks} touched={diagRollTouchedRocks} stopped={diagRollStoppedRocks} " +
+               $"end_horiz_mean_m={F(endHMean)} end_horiz_max_m={F(diagRollTouchedRocks > 0 ? diagRollEndHorizMax : double.NaN)} " +
+               $"end_path_mean_m={F(endPMean)} end_path_max_m={F(diagRollTouchedRocks > 0 ? diagRollEndPathMax : double.NaN)} " +
+               $"end_time_mean_s={F(endTMean)} end_time_max_s={F(diagRollTouchedRocks > 0 ? diagRollEndTimeMax : double.NaN)} " +
+               $"stop_horiz_mean_m={F(stopHMean)} stop_horiz_max_m={F(diagRollStoppedRocks > 0 ? diagRollStopHorizMax : double.NaN)} " +
+               $"stop_time_mean_s={F(stopTMean)} stop_time_max_s={F(diagRollStoppedRocks > 0 ? diagRollStopTimeMax : double.NaN)}";
     }
 
     private readonly List<ArticulationBody> machineBodies = new List<ArticulationBody>();
@@ -1649,8 +1788,9 @@ public class SoilParticleSettings : MonoBehaviour
         foreach (var rock in rocks.ToArray())
         {
             if (rock == null) continue;
-            if (excludeDepositUnderBodies && IsDepositUnderBody(rock.transform.position, rock)) { diagDiscardedUnderBodyM3 += particle_volume; Destroy(rock); continue; }
+            if (excludeDepositUnderBodies && IsDepositUnderBody(rock.transform.position, rock)) { diagDiscardedUnderBodyM3 += particle_volume; RecordRockRoll(rock, "final_discard"); Destroy(rock); continue; }
             ModifyTerrain(rock.transform.position, particle_volume);
+            RecordRockRoll(rock, "final_deposit");
             Destroy(rock);
         }
         rocks.Clear();

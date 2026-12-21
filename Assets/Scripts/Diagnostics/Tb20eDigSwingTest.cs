@@ -194,7 +194,7 @@ public class Tb20eDigSwingTest : MonoBehaviour
         freezeLastOnly = label.Contains("_freezelast") || label.Contains("_freezesync");
         freezePeriodicOnly = label.Contains("_freezesync");
         blockDig = label.Contains("_blockdig");
-        foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) { soil.diagRecordModify = true; soil.diagRecordWait = true; }
+        foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) { soil.diagRecordModify = true; soil.diagRecordWait = true; soil.diagRecordRoll = true; }
         frameRecordStart = Time.realtimeSinceStartup + FrameRecordSkipSeconds;
         blockDeposit = label.Contains("_blockdep");
         if (label.Contains("_nodefer")) foreach (var soil in FindObjectsOfType<SoilParticleSettings>()) soil.deferDepositWhileMachineMoves = false;
@@ -711,6 +711,7 @@ public class Tb20eDigSwingTest : MonoBehaviour
         File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.contacts.csv"), contacts.ToString());
         if (soilSettings != null) soilSettings.DumpDiagContacts(Path.Combine(BridgeDir, $"motion_test_{label}.soil.csv"));
         if (soilSettings != null) File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.modify.csv"), "t,caller,x,z,dist_m,under_body,track_dist_m\n" + soilSettings.diagModifyLog);
+        if (soilSettings != null) File.WriteAllText(Path.Combine(BridgeDir, $"motion_test_{label}.roll.csv"), "t,reason,tag,touched,end_horiz_m,end_path_m,end_time_s,stopped,stop_horiz_m,stop_time_s,dy_m\n" + soilSettings.diagRollLog);
         // 終了後（Exit までの間）に届く接触の通知は書かない
         foreach (var logger in controller.GetComponentsInChildren<Tb20eContactLogger>(true)) logger.sink = null;
         float settle = RollSettleTime(out float finalRoll);
@@ -728,6 +729,8 @@ public class Tb20eDigSwingTest : MonoBehaviour
                                $"age_mean_s={F(soilSettings.diagDepositCount > 0 ? (float)(soilSettings.diagDepositAgeSum / soilSettings.diagDepositCount) : float.NaN)} age_max_s={F(soilSettings.diagDepositAgeMax)} rocks_left={SoilRockCount()}");
         if (soilSettings != null)
             summary.AppendLine(WaitBreakdownReport());
+        if (soilSettings != null)
+            summary.AppendLine(soilSettings.DiagRollSummary());
         if (soilSettings != null)
             summary.AppendLine($"edge require={soilSettings.requireEdgeEntry} pressure_kpa={F(soilSettings.edgePenetrationPressureKPa)} max_kpa={F(soilSettings.diagMaxEdgePressureKPa)} " +
                                $"accepted={soilSettings.diagEdgeAccepted} rej_not_edge={soilSettings.diagEdgeRejectNotEdge} rej_angle={soilSettings.diagEdgeRejectAngle} rej_pressure={soilSettings.diagEdgeRejectPressure}");

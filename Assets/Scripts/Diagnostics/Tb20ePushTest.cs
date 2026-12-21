@@ -72,6 +72,12 @@ public class Tb20ePushTest : MonoBehaviour
         var requestedLabel = File.ReadAllText(RequestPath).Trim();
         File.Delete(RequestPath);
         if (string.IsNullOrEmpty(requestedLabel)) requestedLabel = "run";
+        // 土の粒が接地後にどれだけ転がるか・バケットから落ちるかの試験（Tb20eSoilRollTest）。
+        if (requestedLabel.Contains("_soilroll"))
+        {
+            new GameObject("Tb20eSoilRollTest").AddComponent<Tb20eSoilRollTest>().label = requestedLabel;
+            return;
+        }
         // 刃先から入らないと掘れないことの試験（Tb20eEdgeDigTest）も同じ起動役から流す。
         if (requestedLabel.Contains("_edgedig"))
         {
