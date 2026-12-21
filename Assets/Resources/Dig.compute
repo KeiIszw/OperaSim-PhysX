@@ -1,6 +1,9 @@
 #pragma kernel Dig
 
 RWTexture2D<float> heightmap;
+// 中心セルを含む 3×3 セルへ足す heightmapTexture の値の合計（体積 [m³] ではない）。
+// 体積からこの値への換算は SoilParticleSettings.ModifyTerrain が行う（セル面積と地形の高さ幅 size.y が要るため）。
+// 以前はここで diff / 9.0 / 2.5 と固定係数にしていて、地形が動く体積は渡した体積の約 3 倍（TB20e のシーンで 3.05 倍）だった。
 float diff;
 int2 pos;
 
@@ -9,5 +12,5 @@ void Dig (uint3 id : SV_DispatchThreadID)
 {
     for (int i = -1; i <= 1; i++)
         for (int j = -1; j <= 1; j++)
-            heightmap[float2(pos.x + i, pos.y + j)] += diff / 9.0 / 2.5;
+            heightmap[float2(pos.x + i, pos.y + j)] += diff / 9.0;
 }

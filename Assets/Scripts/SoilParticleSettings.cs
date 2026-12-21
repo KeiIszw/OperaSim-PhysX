@@ -1525,8 +1525,12 @@ public class SoilParticleSettings : MonoBehaviour
         float sy = terrainData.size.y;
         double cellArea = (double)terrainData.size.x / (xRes - 1) * terrainData.size.z / (yRes - 1);
         float[,] h0 = terrainData.GetHeights(cx - 3, cy - 3, 7, 7);
+        // TerrainData の高さは 16 ビット（size.y が 100 m なら 1 段 0.003 m）で、粒 1 個の高さ変化（約 0.017 m）の約 5 段分しかなく、
+        // 丸めで体積が数 % ずれて見える。換算そのものを確かめるため、浮動小数（RFloat）の GPU 側も同じ範囲で測る。
+        double gpu0 = ReadGpuRegionSum(cx - 3, cy - 3, 7, 7);
         // CopyActiveRenderTextureToHeightmap（SyncControl.None）だけでは CPU 側の高さが更新されないので、SyncHeightmap で反映してから読む
         ModifyTerrain(p, -v);
+        double gpu1 = ReadGpuRegionSum(cx - 3, cy - 3, 7, 7);
         terrainData.SyncHeightmap();
         float[,] h1 = terrainData.GetHeights(cx - 3, cy - 3, 7, 7);
         ModifyTerrain(p, v);
@@ -1545,7 +1549,21 @@ public class SoilParticleSettings : MonoBehaviour
             }
         string F(double d) => d.ToString("0.#####", System.Globalization.CultureInfo.InvariantCulture);
         return $"probe v_m3={F(v)} base_height_m={F(h0[3, 3] * sy)} dig_dv_m3={F(dvDig)} return_dv_m3={F(dvBack)} dig_center_dh_m={F(centerDig)} return_center_dh_m={F(centerBack)} dig_min_dh_m={F(maxDig)} return_max_dh_m={F(maxBack)} " +
-               $"back_to_original_max_abs_m={F(MaxAbsDiff(h0, h2) * sy)} unit_scale_dv_per_v={F(-dvDig / v)}";
+               $"back_to_original_max_abs_m={F(MaxAbsDiff(h0, h2) * sy)} unit_scale_dv_per_v={F(-dvDig / v)} " +
+               $"gpu_dig_dv_m3={F((gpu1 - gpu0) * 2.0 * sy * cellArea)} gpu_unit_scale_dv_per_v={F(-(gpu1 - gpu0) * 2.0 * sy * cellArea / v)}";
+    }
+    /// <summary>診断用。GPU 側の高さ（RFloat、heightmapTexture の値）の矩形内の合計。</summary>
+    private double ReadGpuRegionSum(int x, int y, int w, int h)
+    {
+        RenderTexture prev = RenderTexture.active;
+        RenderTexture.active = heightmapRT0;
+        var tex = new Texture2D(w, h, TextureFormat.RFloat, false, true);
+        tex.ReadPixels(new Rect(x, y, w, h), 0, 0);
+        RenderTexture.active = prev;
+        double sum = 0.0;
+        foreach (float v in tex.GetRawTextureData<float>()) sum += v;
+        Destroy(tex);
+        return sum;
     }
     private static float MaxAbsDiff(float[,] a, float[,] b)
     {
@@ -1622,7 +1640,12 @@ public class SoilParticleSettings : MonoBehaviour
         var posYInTerrain = Mathf.Clamp(Mathf.RoundToInt(relpos.z / terrainData.size.z * (yRes - 1)), 0, yRes - 1);
 
         cs2.SetTexture(digKernelIdx, "heightmap", heightmapRT0);
-        cs2.SetFloat("diff", diff);
+        // 体積 [m³] を heightmapTexture の値の合計へ換算して渡す。Dig.compute はこの値を 9 で割って 3×3 セルへ均等に足すので、
+        // 地形が動く体積 ＝ 渡す値 × セル面積 × 2 × size.y（テクスチャの値は 0〜0.5 が高さ 0〜size.y に当たるため 2 倍）。
+        // これが diff と一致するように割る。以前は固定の 1/22.5 で、TB20e のシーン（セル 0.195 m、size.y 100 m）では
+        // 地形が粒の体積の約 3.05 倍動いた（2026-12-21 の計測）。粒 1 個の穴・山の高さは体積保存の高さと一致する。
+        float cellArea = terrainData.size.x / (xRes - 1) * terrainData.size.z / (yRes - 1);
+        cs2.SetFloat("diff", diff / (cellArea * 2f * terrainData.size.y));
         cs2.SetVector("pos", new Vector2(posXInTerrain, posYInTerrain));
 
         cs2.Dispatch(digKernelIdx, 1, 1, 1);

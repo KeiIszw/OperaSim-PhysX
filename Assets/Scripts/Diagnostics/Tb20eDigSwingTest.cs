@@ -629,18 +629,17 @@ public class Tb20eDigSwingTest : MonoBehaviour
         {
             var rb = soil.rockPrefab.GetComponent<Rigidbody>();
             text.AppendLine($"soil enable={soil.enable} rock_mass_kg={(rb != null ? F(rb.mass) : "none")} radius={F(soil.particleVisualRadius)} ignore_crawler={soil.ignoreCrawlerParticleCollisions}");
-            // 粒 1 個を地形へ戻した時（ModifyTerrain）の高さの変化。Dig.compute は 3×3 セルへ
-            // 体積/9/2.5 を足す。足す先は heightmapTexture の値（0〜0.5 が 0〜size.y）なので、メートルに直すと
-            // 体積/22.5 × 2 × size.y（セルの面積で割っていない）。体積は粒 1 個分（基準体積 × particleVolumeMultiplier）。
-            // 2026-12-21 の計測で、掘る側（−）と戻す側（＋）は同じ換算で対称、地形の体積変化は粒の体積の
-            // terrain_dv_per_particle_volume 倍（size.y とセルの大きさで決まる）と分かった。
+            // 粒 1 個を地形へ戻した時（ModifyTerrain）の高さの変化。ModifyTerrain は体積を 3×3 セルへ均等に
+            // 足す値へ換算するので、中心 1 セルの高さの変化 ＝ 体積 / (9 × セル面積)（体積保存の高さ）になる。
+            // 体積は粒 1 個分（基準体積 × particleVolumeMultiplier）。terrain_dv_per_particle_volume は
+            // 地形の体積変化 / 粒の体積（1 なら一致。2026-12-21 の修正前は固定係数で約 3.05 だった）。
             var td = soil.GetComponent<Terrain>().terrainData;
             float baseVolume = 4f / 3f * Mathf.PI * Mathf.Pow(soil.particleVisualRadius, 3);
             float particleVolume = baseVolume * Mathf.Max(1f, soil.particleVolumeMultiplier);
             float cell = td.size.x / (td.heightmapResolution - 1);
             text.AppendLine($"terrain size={td.size.ToString("F2")} heightmap_res={td.heightmapResolution} cell_m={F(cell)} " +
-                            $"base_volume_m3={F(baseVolume)} particle_volume_m3={F(particleVolume)} height_per_particle_deposit_m={F(particleVolume / 22.5f * 2f * td.size.y)} " +
-                            $"height_if_volume_conserved_m={F(particleVolume / 9f / (cell * cell))} terrain_dv_per_particle_volume={F(9f * cell * cell * 2f * td.size.y / 22.5f)}");
+                            $"base_volume_m3={F(baseVolume)} particle_volume_m3={F(particleVolume)} height_per_particle_deposit_m={F(particleVolume / 9f / (cell * cell))} " +
+                            $"terrain_dv_per_particle_volume=1");
         }
         return text.ToString();
     }
@@ -648,17 +647,16 @@ public class Tb20eDigSwingTest : MonoBehaviour
     /// <summary>
     /// 体積の収支を 2 行で返す。1 行目は試験が終わった時点そのまま、2 行目は残っている粒をすべて地形へ戻した後。
     /// 地形の体積変化は、Play 開始時の高さとの差 × セル面積で数える（物理が見る TerrainData と GPU 側の 2 通り）。
-    /// ModifyTerrain へ渡す量 1 に対し地形の体積は scale 倍（Dig.compute の換算。掘る側・戻す側で同じ）変わるので、
-    /// 粒が全部戻れば「地形の体積変化 ＝ −scale × (粒のまま残る体積＋機体の下で消した体積＋地形から削って粒にしていない端数)」となるはず。
+    /// ModifyTerrain へ渡す量 1 に対し地形の体積は scale 倍変わる。換算は ModifyTerrain が体積に合わせるので scale は 1
+    /// （2026-12-21 の修正前は固定係数で約 3.05 倍だった）。粒が全部戻れば
+    /// 「地形の体積変化 ＝ −scale × (粒のまま残る体積＋機体の下で消した体積＋地形から削って粒にしていない端数)」となるはず。
     /// err_pct はその食い違いを、掘った量の地形換算（scale × dig_requested）に対する % で表す。
     /// 端数は力に応じた掘削（硬さの設定あり）でだけ、削った後に粒の分へ数える。従来の掘削では削る前に積むので数えない。
     /// </summary>
     string VolumeBalanceReport()
     {
         var text = new StringBuilder();
-        var td = soilSettings.GetComponent<Terrain>().terrainData;
-        double cell = td.size.x / (td.heightmapResolution - 1);
-        double scale = 9.0 * cell * cell * 2.0 * td.size.y / 22.5;
+        const double scale = 1.0;
         for (int phase = 0; phase < 2; phase++)
         {
             if (phase == 1) soilSettings.DiagDepositAllNow();
