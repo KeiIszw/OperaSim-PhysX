@@ -53,8 +53,8 @@ public static class Tb20eHardnessInspectorTest
         SetPreset(so, soil, pPreset, SoilHardnessPreset.Soft);
         Check("preset_soft_fills_fields",
             soil.hardnessPreset == SoilHardnessPreset.Soft &&
-            Mathf.Approximately(soil.digThresholdN, 2000f) &&
-            Mathf.Approximately(soil.digVolumeRate, 4e-5f) &&
+            Mathf.Approximately(soil.digThresholdN, 600f) &&
+            Mathf.Approximately(soil.digVolumeRate, 6e-5f) &&
             Mathf.Approximately(soil.EffectiveDigThresholdN, soil.digThresholdN) &&
             Mathf.Approximately(soil.EffectiveDigVolumeRate, soil.digVolumeRate),
             $"preset={soil.hardnessPreset} thr={soil.digThresholdN} rate={soil.digVolumeRate}");
@@ -107,8 +107,8 @@ public static class Tb20eHardnessInspectorTest
         SetPreset(so, soil, pPreset, SoilHardnessPreset.Custom);
         Check("soft_to_custom_keeps_values",
             soil.hardnessPreset == SoilHardnessPreset.Custom &&
-            Mathf.Approximately(soil.digThresholdN, 2000f) &&
-            Mathf.Approximately(soil.digVolumeRate, 4e-5f),
+            Mathf.Approximately(soil.digThresholdN, 600f) &&
+            Mathf.Approximately(soil.digVolumeRate, 6e-5f),
             $"preset={soil.hardnessPreset} thr={soil.digThresholdN} rate={soil.digVolumeRate}");
 
         // 7. 実行時 API TrySetHardnessPreset / SetHardnessCustom も欄と一致すること。

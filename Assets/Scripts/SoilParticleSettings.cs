@@ -975,18 +975,23 @@ public class SoilParticleSettings : MonoBehaviour
     }
 
     // 段階ごとの掘れ始める力 [N] と掘れる速さの係数 [m³/(N·s)]。
-    // 根拠（2026-12-21。換算修正 96f794f・刃先判定 requireEdgeEntry=true 後の Tb20eEdgeDigTest "_contact" で再調整）:
+    // 根拠（2026-12-21。換算修正 96f794f・刃先判定 requireEdgeEntry=true 後の Tb20eEdgeDigTest "_contact" で調整）:
     //   - 載せただけ（_touch_lever0、接地直後にブームレバー 0）: ならした力 平均 8 N・最大 398 N、刃先圧力 ≤0.002 kPa（掘削 0 回）。
-    //   - 刃先から押し込んだ時（レバー 20/50/100%、旧 Hard 基準）: 定常的なならした力は 3.7〜3.85 kN、最大 4.05〜4.09 kN（傾き 6° 上限まで）。
-    //   - 換算修正後の Default（力に依存しない従来掘削）の実効掘削速度は 0.070〜0.081 m³/s。
-    //   - 旧 Soft（4.0 kN, 5e-5）は平均の押し付け力が閾値に届かず 0.012〜0.017 m³/s（Default の約 1/5）と硬すぎた。
-    //   - 新 Soft は軽い押し（20%）でも掘れて全開なら Default に近い速さ（~0.07〜0.08 m³/s）になるよう 2.0 kN・4e-5 に緩和。
-    //   - 新 Medium は旧 Soft 付近の中間（~0.02 m³/s）、新 Hard は強く押した時だけわずかに削れる硬い地盤（0〜0.002 m³/s）とする。
-    //   - edgePenetrationPressureKPa（200 kPa ≒ 刃先力 1.86 kN）は刃先の向き・集中圧力の幾何条件として別軸のまま維持する。
+    //     掘れ始める力はこの最大より上にしないと、載せただけで掘れてしまう。
+    //   - 刃先から押し込んだ時（レバー 20/50/100%）: ならした力は平均 2.2〜3.85 kN、最大 4.05〜5.3 kN。
+    //   - 換算修正後の Default（力に依存しない従来掘削）の実効掘削速度は 0.064〜0.078 m³/s。
+    //   - 旧 Soft（2.0 kN・4e-5）は押し付けの力が 2 kN を下回る間は掘れず、軽い押し（20%）で Default の約半分（0.036 m³/s）、
+    //     けいさんが GUI で触ると「まだ硬い」と感じる硬さだった。
+    //   - 新 Soft は閾値を載せただけの最大（398 N）の 1.5 倍の 600 N まで下げ、係数を 6e-5 にした。軽い押し（20%）でも
+    //     Default 以上（~0.07〜0.08 m³/s）、強く押せば Default を超える（上限は MinDigWriteIntervalSeconds で決まる約 0.14 m³/s）。
+    //   - 新 Soft で刃先圧力の閾値（edgePenetrationPressureKPa、既定 200 kPa ≒ 刃先力 1.86 kN）が先に効くと予想したが、
+    //     30 kPa と 200 kPa でレバー 5/10/20% の掘れる速さに差がなかった（0.004 と 0.006、0.031 と 0.036、0.074 と 0.076 m³/s）。
+    //     掘れる条件は掘れ始める力の方が先に決めるので、刃先圧力はプリセットごとに持たせず 1 つのままにする。
+    //   - Medium・Hard は、Soft が柔らかくなっても Soft < Medium < Hard の順が保たれるので値を変えない。
     private static readonly (float thresholdN, float rate)[] HardnessPresets =
     {
         (0f, 0f),         // Default（力に依存しない従来の掘削。欄も 0）
-        (2000f, 4e-5f),   // Soft
+        (600f, 6e-5f),    // Soft
         (3200f, 2.5e-5f), // Medium
         (4000f, 1e-5f),   // Hard
         (0f, 0f),         // Custom（欄の値をそのまま使う）
@@ -1105,6 +1110,11 @@ public class SoilParticleSettings : MonoBehaviour
     // 地形を 1 回書き換える最小の体積（粒 1 個分に対する割合）。小さな量を 0.01 s ごとに書くと、書き込みのたびに
     // 地形の当たり判定が更新されて接触が揺れるので、ある程度たまってからまとめて削る。
     private const float MinDigChunkRatio = 0.125f;
+    // 力に応じた掘削で地形を書き換える最小の間隔 [s] と、削れずに溜めておく体積の上限（粒 1 個分に対する割合）。
+    // 間隔 0.04 s・1 回最大 粒 1 個分なら、掘れる速さの上限は 粒 1 個分 ÷ 0.04 s ≒ 0.14 m³/s（Default の実効 0.064〜0.081 m³/s の 1.8〜2.2 倍）。
+    // 書き込みは最大 25 回/s（Default は約 11 回/s）。間隔なしでは 45 回/s になり、50 ms を超えるフレームが出た。
+    private const float MinDigWriteIntervalSeconds = 0.04f;
+    private const float MaxPendingDigRatio = 2.0f;
 
     // 刃先の接触力のならし（requireEdgeEntry の時だけ使う）。バケット全体の接触力（contactForceSum）とは別に、
     // 刃先の当たり判定と地形の接触だけを同じ時定数でならす。
@@ -1165,7 +1175,8 @@ public class SoilParticleSettings : MonoBehaviour
                 {
                     // 接触が 0.1 s 以上途切れていたら、古い分は捨てる（離れている間に溜まった分で触れ直した瞬間に削らない）。
                     if (now - contactForceStamp > 0.1) pendingExcessVolume = 0f;
-                    else pendingExcessVolume += rate * Mathf.Max(filteredForce - EffectiveDigThresholdN, 0f) * dt;
+                    else pendingExcessVolume = Mathf.Min(pendingExcessVolume + rate * Mathf.Max(filteredForce - EffectiveDigThresholdN, 0f) * dt,
+                                                         particle_volume * MaxPendingDigRatio);
                 }
             }
             contactForceStamp = now;
@@ -1318,7 +1329,9 @@ public class SoilParticleSettings : MonoBehaviour
                 if (rate > 0f)
                 {
                     // 速さ係数あり: 閾値を超えた力で溜まった体積を、ある程度たまったら 1 回に最大で粒 1 個分まで削る。
-                    if (pendingExcessVolume >= particle_volume * MinDigChunkRatio)
+                    // 地形を書き換えるたびに GPU からの読み戻しと当たり判定の更新が走り重いので、書き込みの間隔は MinDigWriteIntervalSeconds 以上あける
+                    // （柔らかい土で閾値を大きく超えた時、毎物理更新に書き込むとフレームが 50 ms を超えた）。間隔の間に溜まった分は次の 1 回でまとめて削る。
+                    if (pendingExcessVolume >= particle_volume * MinDigChunkRatio && now - last_created_time >= MinDigWriteIntervalSeconds)
                     {
                         removed = Mathf.Min(particle_volume, pendingExcessVolume);
                         pendingExcessVolume -= removed;
