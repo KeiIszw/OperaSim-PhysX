@@ -157,6 +157,18 @@ public class Tb20eLeverController : MonoBehaviour
         positiveDirectionSign = -1.0f
     };
 
+    [Header("Upper Body Inertia")]
+    [Tooltip("true のとき、上部旋回体（body_link）の慣性テンソルが未設定（automaticInertiaTensor=true）のまま異常値になっている場合に実機相当値へ補正する。")]
+    public bool overrideUpperBodyInertia = true;
+
+    // 上部旋回体（1,010 kg, 約 1.6m × 1.0m × 1.2m）の直方体近似 I = m/12*(a^2+b^2) [kg·m²]。
+    // 軸は base_link が y 軸 +90° 回転しているため x=前後（ロール）, y=上下（ヨー）, z=左右（ピッチ）。
+    // シーンでは重心だけを手動で下げ（automaticCenterOfMass=false）、慣性は自動計算のままだったため
+    // I=(2267.67, 146.43, 2284.63) とロール・ピッチが実機の約7〜11倍、ヨーが約半分になり、
+    // 掘削後の着地・boom_up で揺れが長引いていた（2026-12-23 計測: boom_up の yawr 最大 14.8→2.2°/s）。
+    [Tooltip("上部旋回体（body_link）の慣性テンソル [kg·m²]（x=前後, y=上下, z=左右）。")]
+    public Vector3 upperBodyInertiaTensor = new Vector3(205f, 300f, 337f);
+
     [Header("Safety")]
     [Min(0.0f)]
     [Tooltip("この秒数を超えて指令が届かなければ、その軸の速度指令と遅延履歴をゼロにする。")]
@@ -188,11 +200,29 @@ public class Tb20eLeverController : MonoBehaviour
         ros = ROSConnection.GetOrCreateInstance();
         emergencyStop = EmergencyStop.GetEmergencyStop(gameObject);
 
+        ApplyUpperBodyInertiaIfNeeded();
         InvalidateAllCommands();
         SubscribeAxis(boom, nameof(boom));
         SubscribeAxis(arm, nameof(arm));
         SubscribeAxis(bucket, nameof(bucket));
         SubscribeAxis(swing, nameof(swing));
+    }
+
+    /// <summary>
+    /// 上部旋回体（swing 軸の ArticulationBody）の慣性テンソルが自動計算のままの場合に、
+    /// シーンファイルを変更せず実機相当の直方体近似値へ補正する。
+    /// すでに手動設定（automaticInertiaTensor=false）されている場合は上書きしない。
+    /// </summary>
+    private void ApplyUpperBodyInertiaIfNeeded()
+    {
+        if (!overrideUpperBodyInertia) return;
+        ArticulationBody upper = swing?.targetArticulationBody;
+        if (upper == null || !upper.automaticInertiaTensor) return;
+        if (upperBodyInertiaTensor.x <= 0f || upperBodyInertiaTensor.y <= 0f || upperBodyInertiaTensor.z <= 0f) return;
+        upper.automaticInertiaTensor = false;
+        upper.inertiaTensor = upperBodyInertiaTensor;
+        upper.inertiaTensorRotation = Quaternion.identity;
+        Debug.Log($"[{nameof(Tb20eLeverController)}] Applied upper body inertia {upperBodyInertiaTensor} to {upper.name}.", this);
     }
 
     private void FixedUpdate()
